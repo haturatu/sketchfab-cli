@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/haturatu/sketchfab-cli/internal/api"
 	"github.com/haturatu/sketchfab-cli/internal/output"
@@ -15,9 +19,15 @@ func newSearchCmd(a *app) *cobra.Command {
 		newSearchModelsCmd(a), newSearchUsersCmd(a), newSearchCollectionsCmd(a))
 }
 
-// searchCmd builds a search subcommand. Flags listed in params are copied to
-// the query when set.
-func searchCmd(a *app, kind string, params map[string]string, print func([]api.Object) error) *cobra.Command {
+// searchScope chooses the endpoint of a search and the parameters its flags
+// set there.
+type searchScope func(*cobra.Command, *api.Client) (string, map[string]string, error)
+
+func everywhere(params map[string]string) searchScope {
+	return func(*cobra.Command, *api.Client) (string, map[string]string, error) { return "/search", params, nil }
+}
+
+func searchCmd(a *app, kind string, scope searchScope, print func([]api.Object) error) *cobra.Command {
 	var jf jsonFlags
 	var limit int
 	cmd := &cobra.Command{
@@ -31,25 +41,19 @@ func searchCmd(a *app, kind string, params map[string]string, print func([]api.O
 			if len(args) > 0 {
 				query.Set("q", strings.Join(args, " "))
 			}
-			for flag, param := range params {
-				f := cmd.Flags().Lookup(flag)
-				if !f.Changed {
-					continue
-				}
-				if values, err := cmd.Flags().GetStringSlice(flag); err == nil {
-					query[param] = values
-				} else {
-					query.Set(param, f.Value.String())
-				}
-			}
 			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
+			path, params, err := scope(cmd, c)
+			if err != nil {
+				return err
+			}
+			flagQuery(cmd, params, query)
 			if err := checkLicense(cmd.Context(), c, query.Get("license")); err != nil {
 				return err
 			}
-			items, err := c.List(cmd.Context(), "/search", query, limit)
+			items, err := c.List(cmd.Context(), path, query, limit)
 			if err != nil {
 				return err
 			}
@@ -65,7 +69,8 @@ func searchCmd(a *app, kind string, params map[string]string, print func([]api.O
 }
 
 func newSearchModelsCmd(a *app) *cobra.Command {
-	cmd := searchCmd(a, "models", map[string]string{
+	var mine bool
+	params := map[string]string{
 		"downloadable":   "downloadable",
 		"animated":       "animated",
 		"rigged":         "rigged",
@@ -85,7 +90,56 @@ func newSearchModelsCmd(a *app) *cobra.Command {
 		"archive":        "available_archive_type",
 		"max-size":       "archives_max_size",
 		"max-resolution": "archives_texture_max_resolution",
-	}, func(models []api.Object) error {
+
+		"max-uv-layers":        "max_uv_layer_count",
+		"archive-max-faces":    "archives_max_face_count",
+		"archive-max-vertices": "archives_max_vertex_count",
+		"archive-max-textures": "archives_max_texture_count",
+		"all-archives":         "archives_flavours",
+	}
+	// Organization searches have their own set of parameters.
+	orgParams := map[string]string{
+		"user": "users", "tag": "orgTags", "project": "projects", "folder": "folders", "visibility": "visibility",
+		"download-type": "downloadable", "pbr": "pbr",
+	}
+	for _, flag := range []string{"animated", "rigged", "min-faces", "max-faces", "file-format", "archive", "max-size",
+		"max-resolution", "archive-max-faces", "archive-max-vertices", "archive-max-textures", "all-archives"} {
+		orgParams[flag] = params[flag]
+	}
+	scope := func(cmd *cobra.Command, c *api.Client) (string, map[string]string, error) {
+		path, supported, where := "/search", params, "--org"
+		switch {
+		case a.org != "":
+			path, supported, where = strings.TrimSuffix(c.ModelsPath, "/models")+"/search", orgParams, "a search without --org"
+			if pbr := cmd.Flags().Lookup("pbr"); pbr.Changed && pbr.Value.String() != "true" && pbr.Value.String() != "false" {
+				return "", nil, errors.New("--pbr only takes true or false with --org")
+			}
+		case mine:
+			path, supported = "/me/search", maps.Clone(params)
+			supported["processing"] = "processing_status"
+			delete(supported, "user")
+			if err := c.RequireAuth(); err != nil {
+				return "", nil, err
+			}
+		}
+		var err error
+		cmd.Flags().Visit(func(f *pflag.Flag) {
+			_, common := params[f.Name]
+			_, org := orgParams[f.Name]
+			if _, ok := supported[f.Name]; ok || err != nil || !common && !org && f.Name != "processing" {
+				return
+			}
+			switch {
+			case f.Name == "processing":
+				where = "--mine"
+			case f.Name == "user" && mine:
+				where = "a search without --mine"
+			}
+			err = fmt.Errorf("--%s needs %s", f.Name, where)
+		})
+		return path, supported, err
+	}
+	cmd := searchCmd(a, "models", scope, func(models []api.Object) error {
 		t := output.Table{Header: []string{"UID", "NAME", "AUTHOR", "FACES", "LICENSE", "DL"}}
 		for _, m := range models {
 			dl := "no"
@@ -97,7 +151,9 @@ func newSearchModelsCmd(a *app) *cobra.Command {
 		return a.printTable(&t)
 	})
 	cmd.Example = `  sf search models "anime character" --rigged --downloadable
-  sf search models chair --license cc0 --max-faces 5000 --json uid,name`
+  sf search models chair --license cc0 --max-faces 5000 --json uid,name
+  sf search models --mine --processing failed
+  sf search models --org my-team chair --visibility private`
 	fl := cmd.Flags()
 	fl.Bool("downloadable", false, "only downloadable models")
 	fl.Bool("animated", false, "only animated models")
@@ -113,6 +169,19 @@ func newSearchModelsCmd(a *app) *cobra.Command {
 	fl.String("file-format", "", "uploaded file format, such as blend or fbx")
 	fl.Int64("max-size", 0, "maximum archive size in bytes")
 	fl.Int("max-resolution", 0, "maximum texture resolution in pixels")
+	fl.Int("max-uv-layers", 0, "maximum number of UV layers")
+	fl.Int("archive-max-faces", 0, "maximum face count of the download")
+	fl.Int("archive-max-vertices", 0, "maximum vertex count of the download")
+	fl.Int("archive-max-textures", 0, "maximum texture count of the download")
+	fl.Bool("all-archives", false, "report every texture resolution of each format in the \"archives\" JSON field")
+	fl.BoolVar(&mine, "mine", false, "search your own models")
+	enumFlag(cmd, new(string), "processing", "processing state: pending, processing, succeeded or failed; with --mine", "pending", "processing", "succeeded", "failed")
+	a.orgFlag(cmd, "search the models of this organization")
+	fl.StringSlice("project", nil, "only models in this project (`uid`); with --org")
+	fl.StringSlice("folder", nil, "only models in this folder (`uid`); with --org")
+	enumFlag(cmd, new(string), "visibility", "public, private, protected or org; with --org", "public", "private", "protected", "org")
+	enumFlag(cmd, new(string), "download-type", "who can download: free or org; with --org", "free", "org")
+	cmd.MarkFlagsMutuallyExclusive("mine", "org")
 	licenseFlag(cmd, new(string), "license slug")
 	enumFlag(cmd, new(string), "pbr", "PBR workflow: true, false, metalness or specular", "true", "false", "metalness", "specular")
 	enumFlag(cmd, new(string), "archive", "available download format: glb, gltf, usdz or source", "glb", "gltf", "usdz", "source")
@@ -122,15 +191,9 @@ func newSearchModelsCmd(a *app) *cobra.Command {
 }
 
 func newSearchUsersCmd(a *app) *cobra.Command {
-	cmd := searchCmd(a, "users", map[string]string{
+	cmd := searchCmd(a, "users", everywhere(map[string]string{
 		"location": "location", "account": "account", "skill": "skills", "sort": "sort_by",
-	}, func(users []api.Object) error {
-		t := output.Table{Header: []string{"USERNAME", "NAME", "MODELS", "FOLLOWERS", "URL"}}
-		for _, u := range users {
-			t.Add(str(u, "username"), str(u, "displayName"), str(u, "modelCount"), str(u, "followerCount"), str(u, "profileUrl"))
-		}
-		return a.printTable(&t)
-	})
+	}), a.printUsers)
 	cmd.Flags().String("location", "", "city or country")
 	cmd.Flags().StringSlice("skill", nil, "skill slug (repeatable or comma-separated)")
 	enumFlag(cmd, new(string), "account", "account type: free, pro or biz", "free", "pro", "biz")
@@ -139,9 +202,9 @@ func newSearchUsersCmd(a *app) *cobra.Command {
 }
 
 func newSearchCollectionsCmd(a *app) *cobra.Command {
-	cmd := searchCmd(a, "collections", map[string]string{
+	cmd := searchCmd(a, "collections", everywhere(map[string]string{
 		"user": "user", "days": "date", "sort": "sort_by",
-	}, a.printCollections)
+	}), a.printCollections)
 	cmd.Flags().StringP("user", "u", "", "only collections by this username")
 	daysFlag(cmd)
 	sortFlag(cmd, "createdAt", "modelCount", "subscriberCount")

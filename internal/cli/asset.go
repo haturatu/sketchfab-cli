@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -18,29 +19,36 @@ import (
 
 // assetKinds maps each reusable asset type to its endpoint and upload field.
 var assetKinds = map[string]struct{ path, field string }{
-	"background":  {"/me/backgrounds", "image"},
-	"environment": {"/me/environments", "environmentFile"},
-	"matcap":      {"/me/matcaps", "image"},
+	"background":  {"/backgrounds", "image"},
+	"environment": {"/environments", "environmentFile"},
+	"matcap":      {"/matcaps", "image"},
 }
 
 func newAssetCmd(a *app) *cobra.Command {
-	cmd := group("asset", "Manage your backgrounds, environments and matcaps",
-		newAssetListCmd(a), newAssetCreateCmd(a), newAssetRenameCmd(a), newAssetDeleteCmd(a))
-	cmd.Long = `Manage the backgrounds, environments and matcaps of your account. Most
-operations require a paid plan.
+	cmd := group("asset", "Manage backgrounds, environments and matcaps",
+		newAssetListCmd(a), newAssetViewCmd(a), newAssetCreateCmd(a), newAssetRenameCmd(a), newAssetDeleteCmd(a))
+	cmd.Long = `Manage the backgrounds, environments and matcaps of your account or, with
+--org, of an organization. Most operations require a paid plan.
 
 KIND is background, environment or matcap. Use the UID of a background or
 environment with 'sf model edit --background-image' or
 '--background-environment'.`
+	for _, child := range cmd.Commands() {
+		a.orgFlag(child, "use the assets of this organization")
+	}
 	return cmd
 }
 
-func assetPath(kind string) (string, error) {
+func (a *app) assetPath(kind string) (string, error) {
 	k, ok := assetKinds[kind]
 	if !ok {
 		return "", fmt.Errorf("unknown asset kind %q; use %s", kind, strings.Join(slices.Sorted(maps.Keys(assetKinds)), ", "))
 	}
-	return k.path, nil
+	if a.org == "" {
+		return "/me" + k.path, nil
+	}
+	org, err := api.OrgPath(a.org)
+	return org + k.path, err
 }
 
 func completeKind(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
@@ -62,7 +70,7 @@ func newAssetListCmd(a *app) *cobra.Command {
 			if err := checkLimit(limit); err != nil {
 				return err
 			}
-			endpoint, err := assetPath(args[0])
+			endpoint, err := a.assetPath(args[0])
 			if err != nil {
 				return err
 			}
@@ -73,7 +81,9 @@ func newAssetListCmd(a *app) *cobra.Command {
 			if err := c.RequireAuth(); err != nil {
 				return err
 			}
-			items, err := c.List(cmd.Context(), endpoint, nil, limit)
+			query := url.Values{}
+			flagQuery(cmd, map[string]string{"sort": "sort_by"}, query)
+			items, err := c.List(cmd.Context(), endpoint, query, limit)
 			if err != nil {
 				return err
 			}
@@ -95,6 +105,7 @@ func newAssetListCmd(a *app) *cobra.Command {
 	}
 	jf.register(cmd)
 	limitFlag(cmd, &limit)
+	sortFlag(cmd, "createdAt")
 	return cmd
 }
 
@@ -107,7 +118,7 @@ func newAssetCreateCmd(a *app) *cobra.Command {
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: completeKind,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			endpoint, err := assetPath(args[0])
+			endpoint, err := a.assetPath(args[0])
 			if err != nil {
 				return err
 			}
@@ -150,7 +161,7 @@ func newAssetRenameCmd(a *app) *cobra.Command {
 			if args[0] != "environment" {
 				return errors.New("only environments can be renamed")
 			}
-			target, err := assetTarget(args)
+			target, err := a.assetTarget(args)
 			if err != nil {
 				return err
 			}
@@ -167,15 +178,15 @@ func newAssetRenameCmd(a *app) *cobra.Command {
 	}
 }
 
-func newAssetDeleteCmd(a *app) *cobra.Command {
-	var yes bool
+func newAssetViewCmd(a *app) *cobra.Command {
+	var jf jsonFlags
 	cmd := &cobra.Command{
-		Use:               "delete KIND UID",
-		Short:             "Delete an asset",
+		Use:               "view KIND UID",
+		Short:             "Show an asset",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: completeKind,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			target, err := assetTarget(args)
+			target, err := a.assetTarget(args)
 			if err != nil {
 				return err
 			}
@@ -186,23 +197,36 @@ func newAssetDeleteCmd(a *app) *cobra.Command {
 			if err := c.RequireAuth(); err != nil {
 				return err
 			}
-			if err := a.confirm(cmd.Context(), yes, fmt.Sprintf("Permanently delete %s %s?", args[0], args[1])); err != nil {
+			asset, err := c.Get(cmd.Context(), target, nil, nil)
+			if err != nil {
 				return err
 			}
-			if err := c.Delete(cmd.Context(), target, nil); err != nil {
-				return err
+			if jf.enabled(a) {
+				return jf.printOne(a, asset)
 			}
-			a.log.Infof("Deleted %s %s", args[0], args[1])
-			return nil
+			return a.printFields([]field{
+				{"Name", str(asset, "name")},
+				{"UID", args[1]},
+				{"Default", str(asset, "isDefault")},
+				{"Brightness", str(asset, "brightness")},
+				{"Created", date(str(asset, "createdAt"))},
+				{"Updated", date(str(asset, "updatedAt"))},
+			})
 		},
 	}
-	yesFlag(cmd, &yes)
+	jf.register(cmd)
+	return cmd
+}
+
+func newAssetDeleteCmd(a *app) *cobra.Command {
+	cmd := a.deleteCmd("delete KIND UID", "Delete an asset", "asset", 2, a.assetTarget)
+	cmd.ValidArgsFunction = completeKind
 	return cmd
 }
 
 // assetTarget builds the endpoint of one asset from KIND and UID arguments.
-func assetTarget(args []string) (string, error) {
-	endpoint, err := assetPath(args[0])
+func (a *app) assetTarget(args []string) (string, error) {
+	endpoint, err := a.assetPath(args[0])
 	if err != nil {
 		return "", err
 	}
