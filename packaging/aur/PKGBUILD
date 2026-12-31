@@ -1,0 +1,36 @@
+pkgname=sketchfab-cli-git
+pkgver=r0
+pkgrel=1
+pkgdesc='Command-line client for Sketchfab'
+arch=('x86_64' 'aarch64')
+url='https://github.com/haturatu/sketchfab-cli'
+license=('BSD-2-Clause')
+makedepends=('git' 'go')
+optdepends=('org.freedesktop.secrets: store tokens in a keyring'
+            'xdg-utils: open models in a browser'
+            'blender: import downloaded models')
+provides=('sketchfab-cli')
+conflicts=('sketchfab-cli')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd "$pkgname"
+  make build completions docs VERSION="$pkgver"
+}
+
+check() {
+  cd "$pkgname"
+  make test
+}
+
+package() {
+  cd "$pkgname"
+  make install PREFIX=/usr DESTDIR="$pkgdir" VERSION="$pkgver"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
