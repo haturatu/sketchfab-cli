@@ -7,7 +7,7 @@ import (
 )
 
 func newUserCmd(a *app) *cobra.Command {
-	return group("user", "Show user profiles", newUserViewCmd(a), newUserMeCmd(a))
+	return group("user", "Show users and edit your profile", newUserViewCmd(a), newUserMeCmd(a), newUserEditCmd(a))
 }
 
 func newUserViewCmd(a *app) *cobra.Command {

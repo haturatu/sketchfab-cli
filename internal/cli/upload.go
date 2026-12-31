@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,9 +17,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/haturatu/sketchfab-cli/internal/api"
+	"github.com/haturatu/sketchfab-cli/internal/output"
 )
-
-const pollInterval = 2 * time.Second
 
 // waitFlags control waiting for server-side processing.
 type waitFlags struct {
@@ -34,7 +34,7 @@ func (w *waitFlags) register(cmd *cobra.Command) {
 func (w *waitFlags) run(ctx context.Context, a *app, c *api.Client, uid string) (api.Object, error) {
 	ctx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
-	m, err := c.WaitProcessed(ctx, uid, pollInterval, func(state string) {
+	m, err := c.WaitProcessed(ctx, uid, a.pollInterval, func(state string) {
 		fmt.Fprintf(a.err, "%s: %s\n", uid, state)
 	})
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -76,6 +76,9 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 			if err != nil {
 				return err
 			}
+			if err := checkLicense(ctx, c, fields.license); err != nil {
+				return err
+			}
 			path := filepath.Clean(args[0])
 			file, err := openUpload(ctx, path)
 			if err != nil {
@@ -91,9 +94,13 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 			}
 			form.Add("isPublished", strconv.FormatBool(!isDraft))
 
-			uid, err := a.upload(ctx, c, form, file, timeout)
-			if err != nil {
+			var uid string
+			err = a.transfer(ctx, file, timeout, func(ctx context.Context, r io.Reader) error {
+				uid, err = c.Upload(ctx, form, file.name, r, file.size)
 				return err
+			})
+			if err != nil {
+				return uploadError(err, "the model may still exist, so check 'sf model list' before trying again")
 			}
 			model := api.Object{"uid": uid, "viewerUrl": modelURL(uid), "uri": c.BaseURL + "/models/" + uid}
 			if wait.enabled {
@@ -110,6 +117,7 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 	}
 	jf.register(cmd)
 	fields.register(cmd)
+	licenseFlag(cmd, &fields.license, licenseUsage)
 	wait.register(cmd)
 	cmd.Flags().BoolVar(&draft, "draft", false, "keep the model unpublished")
 	cmd.Flags().BoolVar(&publish, "publish", false, "publish the model once processed")
@@ -118,17 +126,99 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 	return cmd
 }
 
-func (a *app) upload(ctx context.Context, c *api.Client, form api.Form, file *uploadFile, timeout time.Duration) (string, error) {
+func newModelReplaceCmd(a *app) *cobra.Command {
+	var fields modelFields
+	var wait waitFlags
+	var yes bool
+	var timeout time.Duration
+	cmd := &cobra.Command{
+		Use:   "replace MODEL PATH",
+		Short: "Replace the file of a model",
+		Long: `Upload a new file for an existing model, keeping its UID and URL.
+
+The previous file cannot be restored. The model stays published or a draft, as
+it was. PATH works as in 'sf model upload'.
+
+The API does not report whether the inspector and AR are enabled, so pass
+--inspectable and --ar again if you use them. Downloadable models always keep
+the inspector.`,
+		Example: `  sf model replace MODEL_UID model.glb --wait`,
+		Args:    cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			c, uid, err := a.ownModel(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			form, err := fields.form(a, cmd)
+			if err != nil {
+				return err
+			}
+			file, err := openUpload(ctx, filepath.Clean(args[1]))
+			if err != nil {
+				return err
+			}
+			defer file.close()
+			model, err := c.Model(ctx, uid, "")
+			if err != nil {
+				return err
+			}
+			// The API documents defaults for fields left out of a replacement:
+			// a draft would be published and the flags would be reset.
+			form.Add("isPublished", strconv.FormatBool(str(model, "publishedAt") != ""))
+			if model["isAgeRestricted"] == true && !cmd.Flags().Changed("age-restricted") {
+				form.Add("isAgeRestricted", "true")
+			}
+			if model["isDownloadable"] == true && !cmd.Flags().Changed("inspectable") {
+				form.Add("isInspectable", "true")
+			}
+			question := fmt.Sprintf("Replace the file of %q (%s) with %s?", output.Clean(str(model, "name")), uid, file.name)
+			if err := a.confirm(ctx, yes, question); err != nil {
+				return err
+			}
+			err = a.transfer(ctx, file, timeout, func(ctx context.Context, r io.Reader) error {
+				_, err := c.SendFile(ctx, http.MethodPut, "/models/"+uid, form, "modelFile", file.name, r, file.size)
+				return err
+			})
+			if err != nil {
+				return uploadError(err, "the file may have been replaced anyway, so check the model before trying again")
+			}
+			if wait.enabled {
+				// Do not mistake the state of the previous file for the new one.
+				if err := api.Sleep(ctx, a.pollInterval); err != nil {
+					return err
+				}
+				if _, err := wait.run(ctx, a, c, uid); err != nil {
+					return err
+				}
+			}
+			_, err = fmt.Fprintln(a.out, modelURL(uid))
+			return err
+		},
+	}
+	fields.register(cmd)
+	wait.register(cmd)
+	yesFlag(cmd, &yes)
+	cmd.Flags().DurationVar(&timeout, "timeout", 2*time.Hour, "abort the transfer after this long")
+	return cmd
+}
+
+// transfer runs send with a progress display and its own time limit.
+func (a *app) transfer(ctx context.Context, file *uploadFile, timeout time.Duration, send func(context.Context, io.Reader) error) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	reader, done := a.track(file, "Uploading "+file.name, file.size)
-	uid, err := c.Upload(ctx, form, file.name, reader, file.size)
-	done()
+	defer done()
+	return send(ctx, reader)
+}
+
+// uploadError adds advice when it is unknown whether the server got the file.
+func uploadError(err error, advice string) error {
 	var apiErr *api.Error
-	if err != nil && !errors.As(err, &apiErr) {
-		return "", fmt.Errorf("upload interrupted; the model may still exist, so check 'sf model list' before trying again: %w", err)
+	if errors.As(err, &apiErr) {
+		return err
 	}
-	return uid, err
+	return fmt.Errorf("upload interrupted; %s: %w", advice, err)
 }
 
 // uploadFile is an open file ready to be sent.

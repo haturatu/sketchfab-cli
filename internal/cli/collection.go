@@ -159,9 +159,11 @@ func newCollectionCreateCmd(a *app) *cobra.Command {
 
 func newCollectionEditCmd(a *app) *cobra.Command {
 	var name, description string
+	var models []string
 	cmd := &cobra.Command{
 		Use:   "edit COLLECTION",
-		Short: "Rename or describe a collection",
+		Short: "Change a collection",
+		Long:  "Change a collection. --model replaces the whole list of models; use 'add' and 'remove' for single ones.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uid, err := api.ParseCollectionUID(args[0])
@@ -169,8 +171,15 @@ func newCollectionEditCmd(a *app) *cobra.Command {
 				return err
 			}
 			newName, newDescription := cmd.Flags().Changed("name"), cmd.Flags().Changed("description")
-			if !newName && !newDescription {
-				return errors.New("nothing to change; pass --name or --description")
+			if !newName && !newDescription && !cmd.Flags().Changed("model") {
+				return errors.New("nothing to change; pass --name, --description or --model")
+			}
+			uids, err := modelUIDs(models)
+			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("model") && len(uids) == 0 {
+				return errEmptyList("model")
 			}
 			c, err := a.client(cmd.Context())
 			if err != nil {
@@ -191,6 +200,7 @@ func newCollectionEditCmd(a *app) *cobra.Command {
 			if newDescription {
 				form.Add("description", description)
 			}
+			form.Add("models", uids...)
 			if _, err := c.Send(cmd.Context(), http.MethodPatch, "/collections/"+uid, form); err != nil {
 				return err
 			}
@@ -200,6 +210,7 @@ func newCollectionEditCmd(a *app) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&name, "name", "n", "", "new name")
 	cmd.Flags().StringVarP(&description, "description", "d", "", "new description")
+	cmd.Flags().StringSliceVar(&models, "model", nil, "model UID or URL (repeatable or comma-separated)")
 	return cmd
 }
 

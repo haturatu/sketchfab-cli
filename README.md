@@ -124,6 +124,9 @@ A directory is zipped before the upload. Use one for formats that reference sepa
 sf model list
 sf model view MODEL_UID --web
 sf model edit MODEL_UID --name "New name" --description-file README.md
+sf model edit MODEL_UID --license free-st
+sf model edit MODEL_UID --shading shadeless --background-color "#202020"
+sf model replace MODEL_UID model.glb
 sf model status MODEL_UID --wait
 sf model unpublish MODEL_UID
 sf model delete MODEL_UID
@@ -132,12 +135,30 @@ sf collection create "Chairs" MODEL_UID
 sf collection add COLLECTION_UID MODEL_UID
 ```
 
+### Properties
+
+| Command | What it changes |
+| --- | --- |
+| `sf model edit` | Name, description, tags, categories, license, price, visibility, password, age restriction, inspector, AR, comments, shading, background, orientation |
+| `sf model publish`, `sf model unpublish` | Published state |
+| `sf model replace` | The model file |
+| `sf model extra` | The extra archive of a model |
+| `sf collection edit` | Name, description, list of models |
+| `sf user edit` | Display name, biography, tagline, website, location, social accounts, skills, account password |
+| `sf asset` | Your backgrounds, environments and matcaps |
+
+List options such as `--tag` replace the whole list. Private models, passwords, AR, extra archives and custom backgrounds need a paid Sketchfab plan.
+
+The license slugs are `by`, `by-sa`, `by-nd`, `by-nc`, `by-nc-sa`, `by-nc-nd`, `cc0`, `free-st` (Free Standard), `st` (Standard) and `ed` (Editorial). `--price` needs `st` or `ed`.
+
+### Other endpoints
+
 `sf api` calls any endpoint that has no command of its own:
 
 ```sh
 sf api /licenses --jq '.results[].slug'
 sf api /me/models --paginate
-sf api /models/MODEL_UID/options --method PATCH -f shading=shadeless
+sf api /me/likes -f model=MODEL_UID
 ```
 
 Run `sf COMMAND --help` or `man sf-model-upload` for all options.

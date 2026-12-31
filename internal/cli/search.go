@@ -46,6 +46,9 @@ func searchCmd(a *app, kind string, params map[string]string, print func([]api.O
 			if err != nil {
 				return err
 			}
+			if err := checkLicense(cmd.Context(), c, query.Get("license")); err != nil {
+				return err
+			}
 			items, err := c.List(cmd.Context(), "/search", query, limit)
 			if err != nil {
 				return err
@@ -110,7 +113,7 @@ func newSearchModelsCmd(a *app) *cobra.Command {
 	fl.String("file-format", "", "uploaded file format, such as blend or fbx")
 	fl.Int64("max-size", 0, "maximum archive size in bytes")
 	fl.Int("max-resolution", 0, "maximum texture resolution in pixels")
-	enumFlag(cmd, new(string), "license", "license slug: "+strings.Join(licenses, ", "), licenses...)
+	licenseFlag(cmd, new(string), "license slug")
 	enumFlag(cmd, new(string), "pbr", "PBR workflow: true, false, metalness or specular", "true", "false", "metalness", "specular")
 	enumFlag(cmd, new(string), "archive", "available download format: glb, gltf, usdz or source", "glb", "gltf", "usdz", "source")
 	daysFlag(cmd)
