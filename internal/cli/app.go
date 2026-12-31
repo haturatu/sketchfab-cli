@@ -54,6 +54,8 @@ type app struct {
 	// baseURL replaces the API root in tests.
 	baseURL  string
 	oauthURL string
+	// pollInterval is the first delay between processing checks.
+	pollInterval time.Duration
 }
 
 func newApp() *app {
@@ -67,7 +69,8 @@ func newApp() *app {
 		cfg:     config.Default(),
 		openURL: openBrowser,
 
-		oauthURL: auth.DefaultOAuthURL,
+		oauthURL:     auth.DefaultOAuthURL,
+		pollInterval: 2 * time.Second,
 	}
 	a.color = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	a.log = &logging.Logger{Out: a.out, Err: a.err, Color: a.color && a.errTTY}
@@ -159,6 +162,7 @@ Exit codes: 0 success, 1 error, 2 cancelled, 4 authentication required,
 		newSearchCmd(a),
 		newCollectionCmd(a),
 		newUserCmd(a),
+		newAssetCmd(a),
 		newAPICmd(a),
 		newConfigCmd(a),
 		newCacheCmd(a),

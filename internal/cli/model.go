@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,13 +16,39 @@ import (
 	"github.com/haturatu/sketchfab-cli/internal/output"
 )
 
-// licenses are the slugs accepted by the API.
-var licenses = []string{"by", "by-sa", "by-nd", "by-nc", "by-nc-sa", "by-nc-nd", "cc0", "ed", "st"}
+// licenses are the slugs known at release time. The API reference lags behind
+// the service, so other values are checked against GET /licenses.
+var licenses = []string{"by", "by-sa", "by-nd", "by-nc", "by-nc-sa", "by-nc-nd", "cc0", "free-st", "st", "ed"}
+
+func licenseFlag(cmd *cobra.Command, dst *string, usage string) {
+	cmd.Flags().StringVar(dst, "license", "", usage+": "+strings.Join(licenses, ", "))
+	_ = cmd.RegisterFlagCompletionFunc("license", cobra.FixedCompletions(licenses, cobra.ShellCompDirectiveNoFileComp))
+}
+
+// checkLicense catches typos before a long upload or a search that would
+// silently match nothing.
+func checkLicense(ctx context.Context, c *api.Client, slug string) error {
+	if slug == "" || slices.Contains(licenses, slug) {
+		return nil
+	}
+	items, err := c.List(ctx, "/licenses", nil, 0)
+	if err != nil {
+		return err
+	}
+	var available []string
+	for _, item := range items {
+		if str(item, "slug") == slug {
+			return nil
+		}
+		available = append(available, str(item, "slug"))
+	}
+	return fmt.Errorf("unknown license %q; available: %s", slug, strings.Join(available, ", "))
+}
 
 func newModelCmd(a *app) *cobra.Command {
 	return group("model", "Manage 3D models",
 		newModelListCmd(a), newModelViewCmd(a), newModelUploadCmd(a), newModelDownloadCmd(a),
-		newModelEditCmd(a), newModelPublishCmd(a, true), newModelPublishCmd(a, false),
+		newModelEditCmd(a), newModelReplaceCmd(a), newModelExtraCmd(a), newModelPublishCmd(a, true), newModelPublishCmd(a, false),
 		newModelStatusCmd(a), newModelDeleteCmd(a))
 }
 
@@ -180,7 +207,7 @@ type modelFields struct {
 	license, passwordFile              string
 	tags, categories                   []string
 	private, inspectable               bool
-	ageRestricted                      bool
+	ageRestricted, ar                  bool
 }
 
 func (f *modelFields) register(cmd *cobra.Command) {
@@ -190,10 +217,10 @@ func (f *modelFields) register(cmd *cobra.Command) {
 	fl.StringVarP(&f.descriptionFile, "description-file", "F", "", "read the description from `file` (\"-\" for stdin)")
 	fl.StringSliceVarP(&f.tags, "tag", "t", nil, "tag slug (repeatable or comma-separated)")
 	fl.StringSliceVar(&f.categories, "category", nil, "category slug (repeatable or comma-separated)")
-	enumFlag(cmd, &f.license, "license", "license slug; this makes the model downloadable by others", licenses...)
 	fl.BoolVar(&f.private, "private", false, "make the model private (paid plans)")
 	fl.BoolVar(&f.inspectable, "inspectable", false, "enable the model inspector (required for downloadable models)")
 	fl.BoolVar(&f.ageRestricted, "age-restricted", false, "mark the model as age-restricted")
+	fl.BoolVar(&f.ar, "ar", false, "enable AR (paid plans)")
 	passwordFlag(cmd, &f.passwordFile, "read the password that will protect the model from `file` (\"-\" for stdin; paid plans)")
 	cmd.MarkFlagsMutuallyExclusive("description", "description-file")
 }
@@ -217,6 +244,12 @@ func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
 	} else if changed("description") {
 		form.Add("description", f.description)
 	}
+	if changed("tag") && len(f.tags) == 0 {
+		return nil, errEmptyList("tag")
+	}
+	if changed("category") && len(f.categories) == 0 {
+		return nil, errEmptyList("category")
+	}
 	form.Add("tags", f.tags...)
 	form.Add("categories", f.categories...)
 	if f.license != "" {
@@ -232,6 +265,7 @@ func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
 		{"private", "private", f.private},
 		{"inspectable", "isInspectable", f.inspectable},
 		{"age-restricted", "isAgeRestricted", f.ageRestricted},
+		{"ar", "isArEnabled", f.ar},
 	} {
 		if changed(b.flag) {
 			form.Add(b.field, strconv.FormatBool(b.value))
@@ -247,15 +281,27 @@ func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
 	return form, nil
 }
 
+const licenseUsage = "license slug; this makes the model downloadable by others"
+
 func newModelEditCmd(a *app) *cobra.Command {
 	var fields modelFields
+	var options viewOptions
 	var comments bool
+	var price int
 	cmd := &cobra.Command{
 		Use:   "edit MODEL",
-		Short: "Change the metadata of a model",
-		Long:  "Change the metadata of a model. Only the given options are updated; --tag and --category replace the whole list.",
+		Short: "Change the properties of a model",
+		Long: `Change the metadata and the 3D view options of a model.
+
+Only the given options are updated; --tag and --category replace the whole list.
+Metadata and view options (--shading, --background-*, --orientation-*) are sent
+as two requests, metadata first.
+
+Use 'sf model replace' to change the model file itself.`,
 		Example: `  sf model edit MODEL_UID --name "New name"
-  sf model edit MODEL_UID --description-file README.md --tag anime,character`,
+  sf model edit MODEL_UID --description-file README.md --tag anime,character
+  sf model edit MODEL_UID --license free-st
+  sf model edit MODEL_UID --shading shadeless --background-color "#202020"`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uid, err := api.ParseModelUID(args[0])
@@ -269,17 +315,50 @@ func newModelEditCmd(a *app) *cobra.Command {
 			if cmd.Flags().Changed("comments") {
 				form.Add("hasCommentsDisabled", strconv.FormatBool(!comments))
 			}
-			if len(form) == 0 {
+			if cmd.Flags().Changed("price") {
+				if price < 0 {
+					return errors.New("--price must not be negative")
+				}
+				form.Add("price", strconv.Itoa(price))
+			}
+			view, err := options.form(cmd)
+			if err != nil {
+				return err
+			}
+			if len(form)+len(view) == 0 {
 				return errors.New("nothing to change; see 'sf model edit --help'")
 			}
-			if err := a.patchModel(cmd.Context(), uid, form); err != nil {
+			c, err := a.client(cmd.Context())
+			if err != nil {
 				return err
+			}
+			if err := c.RequireAuth(); err != nil {
+				return err
+			}
+			if err := checkLicense(cmd.Context(), c, fields.license); err != nil {
+				return err
+			}
+			if len(form) > 0 {
+				if _, err := c.Send(cmd.Context(), http.MethodPatch, "/models/"+uid, form); err != nil {
+					return err
+				}
+			}
+			if len(view) > 0 {
+				if _, err := c.Send(cmd.Context(), http.MethodPatch, "/models/"+uid+"/options", view); err != nil {
+					if len(form) > 0 {
+						err = fmt.Errorf("the metadata was updated, but the view options were not: %w", err)
+					}
+					return err
+				}
 			}
 			a.log.Infof("Updated %s", modelURL(uid))
 			return nil
 		},
 	}
 	fields.register(cmd)
+	licenseFlag(cmd, &fields.license, licenseUsage)
+	options.register(cmd)
+	cmd.Flags().IntVar(&price, "price", 0, "price for sale; needs the st or ed license")
 	cmd.Flags().BoolVar(&comments, "comments", true, "allow comments")
 	return cmd
 }
