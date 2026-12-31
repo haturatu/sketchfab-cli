@@ -1,0 +1,423 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/haturatu/sketchfab-cli/internal/api"
+	"github.com/haturatu/sketchfab-cli/internal/output"
+)
+
+// licenses are the slugs accepted by the API.
+var licenses = []string{"by", "by-sa", "by-nd", "by-nc", "by-nc-sa", "by-nc-nd", "cc0", "ed", "st"}
+
+func newModelCmd(a *app) *cobra.Command {
+	return group("model", "Manage 3D models",
+		newModelListCmd(a), newModelViewCmd(a), newModelUploadCmd(a), newModelDownloadCmd(a),
+		newModelEditCmd(a), newModelPublishCmd(a, true), newModelPublishCmd(a, false),
+		newModelStatusCmd(a), newModelDeleteCmd(a))
+}
+
+func limitFlag(cmd *cobra.Command, limit *int) {
+	cmd.Flags().IntVarP(limit, "limit", "L", 30, "maximum number of results (0 for all)")
+}
+
+func checkLimit(limit int) error {
+	if limit < 0 {
+		return errors.New("--limit must not be negative")
+	}
+	return nil
+}
+
+func newModelListCmd(a *app) *cobra.Command {
+	var jf jsonFlags
+	var limit int
+	var user, query string
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List your models, or the public models of a user",
+		Example: `  sf model list --limit 100
+  sf model list --json uid,name,viewerUrl
+  sf model list --user Smithsonian`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := checkLimit(limit); err != nil {
+				return err
+			}
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			path, params := "/me/models", url.Values{}
+			switch {
+			case user != "":
+				name, err := api.ParseUser(user)
+				if err != nil {
+					return err
+				}
+				path = "/models"
+				params.Set("user", name)
+				if query != "" {
+					path = "/search"
+					params.Set("type", "models")
+				}
+			case query != "":
+				path = "/me/search"
+				params.Set("type", "models")
+			}
+			if query != "" {
+				params.Set("q", query)
+			}
+			if user == "" {
+				if err := c.RequireAuth(); err != nil {
+					return err
+				}
+			}
+			models, err := c.List(cmd.Context(), path, params, limit)
+			if err != nil {
+				return err
+			}
+			if jf.enabled(a) {
+				return jf.printList(a, models)
+			}
+			t := output.Table{Header: []string{"UID", "NAME", "STATUS", "CREATED"}}
+			for _, m := range models {
+				t.Add(str(m, "uid"), str(m, "name"), modelStatus(m), date(str(m, "createdAt")))
+			}
+			return a.printTable(&t)
+		},
+	}
+	jf.register(cmd)
+	limitFlag(cmd, &limit)
+	cmd.Flags().StringVarP(&user, "user", "u", "", "list the public models of this user")
+	cmd.Flags().StringVarP(&query, "query", "q", "", "only models matching these keywords")
+	return cmd
+}
+
+func newModelViewCmd(a *app) *cobra.Command {
+	var jf jsonFlags
+	var web bool
+	var passwordFile string
+	cmd := &cobra.Command{
+		Use:   "view MODEL",
+		Short: "Show a model",
+		Long:  "Show a model. MODEL is a UID or a Sketchfab URL.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			uid, err := api.ParseModelUID(args[0])
+			if err != nil {
+				return err
+			}
+			if web {
+				return a.openURL(modelURL(uid))
+			}
+			password, err := a.readPassword(passwordFile)
+			if err != nil {
+				return err
+			}
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			m, err := c.Model(cmd.Context(), uid, password)
+			if err != nil {
+				return err
+			}
+			if jf.enabled(a) {
+				return jf.printOne(a, m)
+			}
+			if err := a.printFields([]field{
+				{"Name", str(m, "name")},
+				{"UID", uid},
+				{"Author", str(m, "user", "username")},
+				{"Status", modelStatus(m)},
+				{"License", str(m, "license", "label")},
+				{"Downloadable", str(m, "isDownloadable")},
+				{"Faces", str(m, "faceCount")},
+				{"Vertices", str(m, "vertexCount")},
+				{"Materials", str(m, "materialCount")},
+				{"Textures", str(m, "textureCount")},
+				{"Animations", str(m, "animationCount")},
+				{"PBR", str(m, "pbrType")},
+				{"Views", str(m, "viewCount")},
+				{"Likes", str(m, "likeCount")},
+				{"Tags", names(m, "tags", "slug")},
+				{"Categories", names(m, "categories", "slug")},
+				{"Created", date(str(m, "createdAt"))},
+				{"Published", date(str(m, "publishedAt"))},
+				{"URL", str(m, "viewerUrl")},
+			}); err != nil {
+				return err
+			}
+			if d := str(m, "description"); d != "" {
+				_, err = fmt.Fprintf(a.out, "\n%s\n", output.CleanText(d))
+			}
+			return err
+		},
+	}
+	jf.register(cmd)
+	cmd.Flags().BoolVarP(&web, "web", "w", false, "open the model in a browser")
+	passwordFlag(cmd, &passwordFile, "read the password of a protected model from `file` (\"-\" for stdin)")
+	return cmd
+}
+
+func passwordFlag(cmd *cobra.Command, dst *string, usage string) {
+	cmd.Flags().StringVar(dst, "password-file", "", usage)
+}
+
+func modelURL(uid string) string { return "https://sketchfab.com/3d-models/" + uid }
+
+// modelFields are the metadata options shared by upload and edit.
+type modelFields struct {
+	name, description, descriptionFile string
+	license, passwordFile              string
+	tags, categories                   []string
+	private, inspectable               bool
+	ageRestricted                      bool
+}
+
+func (f *modelFields) register(cmd *cobra.Command) {
+	fl := cmd.Flags()
+	fl.StringVarP(&f.name, "name", "n", "", "model name")
+	fl.StringVarP(&f.description, "description", "d", "", "description (Markdown)")
+	fl.StringVarP(&f.descriptionFile, "description-file", "F", "", "read the description from `file` (\"-\" for stdin)")
+	fl.StringSliceVarP(&f.tags, "tag", "t", nil, "tag slug (repeatable or comma-separated)")
+	fl.StringSliceVar(&f.categories, "category", nil, "category slug (repeatable or comma-separated)")
+	enumFlag(cmd, &f.license, "license", "license slug; this makes the model downloadable by others", licenses...)
+	fl.BoolVar(&f.private, "private", false, "make the model private (paid plans)")
+	fl.BoolVar(&f.inspectable, "inspectable", false, "enable the model inspector (required for downloadable models)")
+	fl.BoolVar(&f.ageRestricted, "age-restricted", false, "mark the model as age-restricted")
+	passwordFlag(cmd, &f.passwordFile, "read the password that will protect the model from `file` (\"-\" for stdin; paid plans)")
+	cmd.MarkFlagsMutuallyExclusive("description", "description-file")
+}
+
+// form converts only the flags the user gave, so nothing else is overwritten.
+func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
+	var form api.Form
+	changed := cmd.Flags().Changed
+	if f.descriptionFile == "-" && f.passwordFile == "-" {
+		return nil, errors.New("only one option can read from stdin")
+	}
+	if changed("name") {
+		form.Add("name", f.name)
+	}
+	if changed("description-file") {
+		text, err := a.readTextFile(f.descriptionFile)
+		if err != nil {
+			return nil, err
+		}
+		form.Add("description", text)
+	} else if changed("description") {
+		form.Add("description", f.description)
+	}
+	form.Add("tags", f.tags...)
+	form.Add("categories", f.categories...)
+	if f.license != "" {
+		form.Add("license", f.license)
+		if !changed("inspectable") {
+			form.Add("isInspectable", "true")
+		}
+	}
+	for _, b := range []struct {
+		flag, field string
+		value       bool
+	}{
+		{"private", "private", f.private},
+		{"inspectable", "isInspectable", f.inspectable},
+		{"age-restricted", "isAgeRestricted", f.ageRestricted},
+	} {
+		if changed(b.flag) {
+			form.Add(b.field, strconv.FormatBool(b.value))
+		}
+	}
+	password, err := a.readPassword(f.passwordFile)
+	if err != nil {
+		return nil, err
+	}
+	if password != "" {
+		form.Add("password", password)
+	}
+	return form, nil
+}
+
+func newModelEditCmd(a *app) *cobra.Command {
+	var fields modelFields
+	var comments bool
+	cmd := &cobra.Command{
+		Use:   "edit MODEL",
+		Short: "Change the metadata of a model",
+		Long:  "Change the metadata of a model. Only the given options are updated; --tag and --category replace the whole list.",
+		Example: `  sf model edit MODEL_UID --name "New name"
+  sf model edit MODEL_UID --description-file README.md --tag anime,character`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			uid, err := api.ParseModelUID(args[0])
+			if err != nil {
+				return err
+			}
+			form, err := fields.form(a, cmd)
+			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("comments") {
+				form.Add("hasCommentsDisabled", strconv.FormatBool(!comments))
+			}
+			if len(form) == 0 {
+				return errors.New("nothing to change; see 'sf model edit --help'")
+			}
+			if err := a.patchModel(cmd.Context(), uid, form); err != nil {
+				return err
+			}
+			a.log.Infof("Updated %s", modelURL(uid))
+			return nil
+		},
+	}
+	fields.register(cmd)
+	cmd.Flags().BoolVar(&comments, "comments", true, "allow comments")
+	return cmd
+}
+
+func (a *app) patchModel(ctx context.Context, uid string, form api.Form) error {
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	_, err = c.Send(ctx, http.MethodPatch, "/models/"+uid, form)
+	return err
+}
+
+func newModelPublishCmd(a *app, publish bool) *cobra.Command {
+	use, short, done := "publish MODEL...", "Publish models", "Published"
+	if !publish {
+		use, short, done = "unpublish MODEL...", "Turn models back into drafts", "Unpublished"
+	}
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			uids, err := modelUIDs(args)
+			if err != nil {
+				return err
+			}
+			for _, uid := range uids {
+				form := api.Form{{Name: "isPublished", Value: strconv.FormatBool(publish)}}
+				if err := a.patchModel(cmd.Context(), uid, form); err != nil {
+					return err
+				}
+				a.log.Infof("%s %s", done, modelURL(uid))
+			}
+			return nil
+		},
+	}
+}
+
+// modelUIDs parses every argument before anything is changed, dropping repeats.
+func modelUIDs(args []string) ([]string, error) {
+	seen := map[string]bool{}
+	var uids []string
+	for _, arg := range args {
+		uid, err := api.ParseModelUID(arg)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[uid] {
+			seen[uid] = true
+			uids = append(uids, uid)
+		}
+	}
+	return uids, nil
+}
+
+func newModelStatusCmd(a *app) *cobra.Command {
+	var jf jsonFlags
+	var wait waitFlags
+	cmd := &cobra.Command{
+		Use:   "status MODEL",
+		Short: "Show the processing state of a model",
+		Long: `Show the processing state of a model: PENDING, PROCESSING, SUCCEEDED or FAILED.
+
+With --wait, a failed state makes the command exit with code 1.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			uid, err := api.ParseModelUID(args[0])
+			if err != nil {
+				return err
+			}
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			var m api.Object
+			if wait.enabled {
+				m, err = wait.run(cmd.Context(), a, c, uid)
+			} else {
+				m, err = c.Model(cmd.Context(), uid, "")
+			}
+			if err != nil {
+				return err
+			}
+			state, reason := api.ProcessingState(m)
+			if jf.enabled(a) {
+				return jf.printOne(a, api.Object{
+					"uid": uid, "name": m["name"], "processing": state, "error": reason,
+					"published": modelStatus(m) == "PUBLISHED", "viewerUrl": m["viewerUrl"],
+				})
+			}
+			if reason != "" {
+				state += "\t" + output.Clean(reason)
+			}
+			_, err = fmt.Fprintln(a.out, state)
+			return err
+		},
+	}
+	jf.register(cmd)
+	wait.register(cmd)
+	return cmd
+}
+
+func newModelDeleteCmd(a *app) *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "delete MODEL...",
+		Short: "Delete models permanently",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			uids, err := modelUIDs(args)
+			if err != nil {
+				return err
+			}
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			if err := c.RequireAuth(); err != nil {
+				return err
+			}
+			question := fmt.Sprintf("Permanently delete %s?", strings.Join(uids, ", "))
+			if err := a.confirm(cmd.Context(), yes, question); err != nil {
+				return err
+			}
+			for _, uid := range uids {
+				if err := c.Delete(cmd.Context(), "/models/"+uid, nil); err != nil {
+					return err
+				}
+				a.log.Infof("Deleted %s", uid)
+			}
+			return nil
+		},
+	}
+	yesFlag(cmd, &yes)
+	return cmd
+}
+
+func yesFlag(cmd *cobra.Command, yes *bool) {
+	cmd.Flags().BoolVarP(yes, "yes", "y", false, "do not ask for confirmation")
+}
