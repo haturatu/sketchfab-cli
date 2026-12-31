@@ -42,7 +42,7 @@ func searchCmd(a *app, kind string, params map[string]string, print func([]api.O
 					query.Set(param, f.Value.String())
 				}
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}

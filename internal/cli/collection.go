@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -38,7 +39,7 @@ func newCollectionListCmd(a *app) *cobra.Command {
 			if err := checkLimit(limit); err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -85,7 +86,7 @@ func newCollectionViewCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -136,7 +137,7 @@ func newCollectionCreateCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -171,7 +172,7 @@ func newCollectionEditCmd(a *app) *cobra.Command {
 			if !newName && !newDescription {
 				return errors.New("nothing to change; pass --name or --description")
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -208,7 +209,7 @@ func newCollectionAddCmd(a *app) *cobra.Command {
 		Short: "Add models to a collection",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, uid, models, err := a.collectionArgs(args)
+			c, uid, models, err := a.collectionArgs(cmd.Context(), args)
 			if err != nil {
 				return err
 			}
@@ -230,7 +231,7 @@ func newCollectionRemoveCmd(a *app) *cobra.Command {
 		Long:  "Remove models from a collection. The models themselves are not deleted.",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, uid, models, err := a.collectionArgs(args)
+			c, uid, models, err := a.collectionArgs(cmd.Context(), args)
 			if err != nil {
 				return err
 			}
@@ -243,7 +244,7 @@ func newCollectionRemoveCmd(a *app) *cobra.Command {
 	}
 }
 
-func (a *app) collectionArgs(args []string) (*api.Client, string, []string, error) {
+func (a *app) collectionArgs(ctx context.Context, args []string) (*api.Client, string, []string, error) {
 	uid, err := api.ParseCollectionUID(args[0])
 	if err != nil {
 		return nil, "", nil, err
@@ -252,7 +253,7 @@ func (a *app) collectionArgs(args []string) (*api.Client, string, []string, erro
 	if err != nil {
 		return nil, "", nil, err
 	}
-	c, err := a.client()
+	c, err := a.client(ctx)
 	return c, uid, models, err
 }
 
@@ -268,7 +269,7 @@ func newCollectionDeleteCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}

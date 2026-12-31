@@ -35,6 +35,14 @@ type Credential struct {
 	Token string `json:"token"`
 	// Scheme is "Token" for API tokens and "Bearer" for OAuth access tokens.
 	Scheme string `json:"scheme"`
+
+	// The remaining fields are set by the OAuth login and used to renew it.
+	RefreshToken string `json:"refresh_token,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	// ExpiresAt and RenewAt are Unix times; 0 means unknown.
+	ExpiresAt int64 `json:"expires_at,omitempty"`
+	RenewAt   int64 `json:"renew_at,omitempty"`
 }
 
 // Client talks to the Sketchfab API.

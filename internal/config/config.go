@@ -28,6 +28,7 @@ type Config struct {
 	DownloadFormat string   `json:"download_format"`
 	Cache          bool     `json:"cache"`
 	Upload         Upload   `json:"upload"`
+	OAuth          OAuth    `json:"oauth"`
 }
 
 // Upload holds upload defaults.
@@ -35,9 +36,20 @@ type Upload struct {
 	Draft bool `json:"draft"`
 }
 
+// OAuth identifies the user's registered application. The client secret is a
+// credential and is stored with the tokens instead.
+type OAuth struct {
+	ClientID    string `json:"client_id,omitempty"`
+	RedirectURI string `json:"redirect_uri"`
+}
+
 // Default returns the built-in settings.
 func Default() *Config {
-	return &Config{Version: 1, Output: "table", Prompt: true, DownloadFormat: "glb", Upload: Upload{Draft: true}}
+	return &Config{
+		Version: 1, Output: "table", Prompt: true, DownloadFormat: "glb",
+		Upload: Upload{Draft: true},
+		OAuth:  OAuth{RedirectURI: "http://127.0.0.1:8723/callback"},
+	}
 }
 
 // Dir returns the configuration directory.
@@ -133,7 +145,7 @@ func (c *Config) RemoveUser(name string) {
 }
 
 // Keys lists the settings available to "sf config".
-var Keys = []string{"output", "prompt", "download_format", "cache", "upload.draft"}
+var Keys = []string{"output", "prompt", "download_format", "cache", "upload.draft", "oauth.client_id", "oauth.redirect_uri"}
 
 // Get returns a setting as text.
 func (c *Config) Get(key string) (string, error) {
@@ -142,6 +154,10 @@ func (c *Config) Get(key string) (string, error) {
 		return c.Output, nil
 	case "download_format":
 		return c.DownloadFormat, nil
+	case "oauth.client_id":
+		return c.OAuth.ClientID, nil
+	case "oauth.redirect_uri":
+		return c.OAuth.RedirectURI, nil
 	}
 	b, err := c.boolSetting(key)
 	if err != nil {
@@ -157,6 +173,12 @@ func (c *Config) Set(key, value string) error {
 		return setEnum(&c.Output, key, value, []string{"table", "json"})
 	case "download_format":
 		return setEnum(&c.DownloadFormat, key, value, Formats)
+	case "oauth.client_id":
+		c.OAuth.ClientID = value
+		return nil
+	case "oauth.redirect_uri":
+		c.OAuth.RedirectURI = value
+		return nil
 	}
 	b, err := c.boolSetting(key)
 	if err != nil {
