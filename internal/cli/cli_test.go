@@ -7,16 +7,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zalando/go-keyring"
 
+	"github.com/haturatu/sketchfab-cli/internal/api"
+	"github.com/haturatu/sketchfab-cli/internal/auth"
 	"github.com/haturatu/sketchfab-cli/internal/config"
 	"github.com/haturatu/sketchfab-cli/internal/logging"
 )
@@ -32,6 +37,8 @@ type env struct {
 	url string
 	mux *http.ServeMux
 	tty bool
+	// open replaces the browser.
+	open func(string) error
 }
 
 type result struct {
@@ -70,8 +77,11 @@ func (e *env) runIn(stdin string, args ...string) result {
 		inTTY: e.tty, errTTY: e.tty,
 		cfg:     config.Default(),
 		log:     &logging.Logger{Out: &out, Err: &errOut},
-		baseURL: e.url + "/v3",
+		baseURL: e.url + "/v3", oauthURL: e.url + "/oauth2",
 		openURL: func(u string) error { fmt.Fprintln(&out, "open", u); return nil },
+	}
+	if e.open != nil {
+		a.openURL = e.open
 	}
 	code := a.run(context.Background(), args)
 	return result{code, out.String(), errOut.String()}
@@ -134,6 +144,137 @@ func TestLoginSwitchLogout(t *testing.T) {
 		t.Errorf("oauth login: %+v", r)
 	}
 	e.ok("user", "me")
+}
+
+// serveOAuth fakes the OAuth server. Each token request yields token N.
+func (e *env) serveOAuth(expiresIn int) *[]url.Values {
+	requests := &[]url.Values{}
+	e.mux.HandleFunc("GET /oauth2/authorize/", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("response_type") != "code" || q.Get("client_id") != "id" {
+			e.t.Errorf("authorize query = %v", q)
+		}
+		back := q.Get("redirect_uri") + "?code=c0de&state=" + url.QueryEscape(q.Get("state"))
+		http.Redirect(w, r, back, http.StatusFound)
+	})
+	e.mux.HandleFunc("POST /oauth2/token/", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		*requests = append(*requests, r.PostForm)
+		if r.PostForm.Get("client_secret") != "shh" {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"error":"invalid_client"}`)
+			return
+		}
+		n := len(*requests)
+		fmt.Fprintf(w, `{"access_token":"a%d","token_type":"Bearer","expires_in":%d,"refresh_token":"r%d"}`, n, expiresIn, n)
+	})
+	e.handle("GET /me", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer a") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		io.WriteString(w, `{"username":"alice"}`)
+	})
+	e.open = func(link string) error {
+		resp, err := http.Get(link)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	return requests
+}
+
+// freeRedirect returns a loopback URI on an unused port.
+func freeRedirect(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return "http://" + l.Addr().String() + "/callback"
+}
+
+func TestWebLoginAndRefresh(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("SKETCHFAB_API_TOKEN", "")
+	t.Setenv("SKETCHFAB_CLIENT_ID", "")
+	t.Setenv("SKETCHFAB_CLIENT_SECRET", "")
+	requests := e.serveOAuth(2592000)
+	redirect := freeRedirect(t)
+
+	if r := e.run("auth", "login", "--web"); r.code != exitError || !strings.Contains(r.err, "client ID") {
+		t.Errorf("no client ID: %+v", r)
+	}
+	login := []string{"auth", "login", "--web", "--client-id", "id", "--redirect-uri", redirect}
+	if r := e.run(login...); r.code != exitError || !strings.Contains(r.err, "SKETCHFAB_CLIENT_SECRET") {
+		t.Errorf("no secret: %+v", r)
+	}
+	t.Setenv("SKETCHFAB_CLIENT_SECRET", "wrong")
+	if r := e.run(login...); r.code != exitError || !strings.Contains(r.err, "invalid_client") || strings.Contains(r.err, "wrong") {
+		t.Errorf("wrong secret: %+v", r)
+	}
+	t.Setenv("SKETCHFAB_CLIENT_SECRET", "shh")
+	e.ok(login...)
+	got := (*requests)[1]
+	if got.Get("grant_type") != "authorization_code" || got.Get("code") != "c0de" || got.Get("redirect_uri") != redirect {
+		t.Errorf("token request = %v", got)
+	}
+
+	// The client ID, redirect URI and secret are remembered.
+	t.Setenv("SKETCHFAB_CLIENT_SECRET", "")
+	e.ok("auth", "login", "--web")
+	if out := e.ok("auth", "status"); !strings.Contains(out, "ok, expires 20") {
+		t.Errorf("status = %q", out)
+	}
+	e.ok("auth", "refresh")
+	got = (*requests)[3]
+	if got.Get("grant_type") != "refresh_token" || got.Get("refresh_token") != "r3" || got.Get("client_id") != "id" {
+		t.Errorf("refresh request = %v", got)
+	}
+	if out := e.ok("auth", "token"); out != "a4\n" || len(*requests) != 4 {
+		t.Errorf("token = %q after %d requests", out, len(*requests))
+	}
+}
+
+func TestAutomaticRenewal(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("SKETCHFAB_API_TOKEN", "")
+	requests := e.serveOAuth(2592000)
+	cfg := config.Default()
+	cfg.AddUser("alice")
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	store := func(secret string, expires int64) {
+		t.Helper()
+		if err := auth.SaveKeyring("alice", api.Credential{
+			Token: "a0", Scheme: "Bearer", RefreshToken: "r0", ClientID: "id", ClientSecret: secret,
+			RenewAt: now - 1, ExpiresAt: expires,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store("shh", now+1000)
+	for range 2 {
+		if out := e.ok("auth", "token"); out != "a1\n" {
+			t.Errorf("token = %q", out)
+		}
+	}
+	if len(*requests) != 1 {
+		t.Errorf("%d token requests, want 1", len(*requests))
+	}
+	// A failed renewal is not fatal while the old token still works.
+	store("wrong", now+1000)
+	if r := e.run("auth", "token"); r.out != "a0\n" || !strings.Contains(r.err, "warning: cannot renew") {
+		t.Errorf("failed renewal: %+v", r)
+	}
+	store("shh", now-1)
+	if r := e.run("user", "me"); r.code != exitAuth || !strings.Contains(r.err, "expired") {
+		t.Errorf("expired: %+v", r)
+	}
 }
 
 func TestModelList(t *testing.T) {
