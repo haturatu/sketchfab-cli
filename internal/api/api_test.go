@@ -51,6 +51,48 @@ func TestParseModelUID(t *testing.T) {
 	}
 }
 
+func TestParseOldModelUID(t *testing.T) {
+	const old = "tDSFgiTspWz3XiHIrWqtbNIkcLL"
+	for _, arg := range []string{old, "https://sketchfab.com/3d-models/upside-down-" + old, "https://sketchfab.com/models/" + old} {
+		if got, err := ParseModelUID(arg); err != nil || got != old {
+			t.Errorf("ParseModelUID(%q) = %q, %v", arg, got, err)
+		}
+	}
+	for _, arg := range []string{old + "x", "https://evil.example/3d-models/" + old, "https://sketchfab.com/" + old} {
+		if got, err := ParseModelUID(arg); err == nil {
+			t.Errorf("ParseModelUID(%q) = %q, want an error", arg, got)
+		}
+	}
+}
+
+func TestUserLookup(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"path":%q}`, r.URL.Path)
+	})
+	for name, want := range map[string]string{"alice": "/users/@alice", uid: "/users/" + uid} {
+		got, err := c.User(context.Background(), name)
+		if path, _ := got["path"].(string); err != nil || !strings.HasSuffix(path, want) {
+			t.Errorf("User(%q) requested %v, %v", name, got, err)
+		}
+	}
+}
+
+func TestOrgPath(t *testing.T) {
+	for arg, want := range map[string]string{
+		"team": "/orgs/@team", "@my-team": "/orgs/@my-team", uid: "/orgs/" + uid,
+		"https://sketchfab.com/orgs/team/projects": "/orgs/@team",
+	} {
+		if got, err := OrgPath(arg); err != nil || got != want {
+			t.Errorf("OrgPath(%q) = %q, %v", arg, got, err)
+		}
+	}
+	for _, arg := range []string{"", "..", "a/b", "a?b", "https://evil.example/orgs/team"} {
+		if got, err := OrgPath(arg); err == nil {
+			t.Errorf("OrgPath(%q) = %q, want an error", arg, got)
+		}
+	}
+}
+
 func TestParseCollectionUID(t *testing.T) {
 	for _, arg := range []string{
 		"https://sketchfab.com/someone/collections/chairs-" + uid,
@@ -222,8 +264,8 @@ func TestUploadSendsKnownLength(t *testing.T) {
 	var form Form
 	form.Add("tags", "a", "b")
 	got, err := c.Upload(context.Background(), form, "a.glb", strings.NewReader(content), int64(len(content)))
-	if err != nil || got != uid {
-		t.Errorf("Upload = %q, %v", got, err)
+	if err != nil || got["uid"] != uid {
+		t.Errorf("Upload = %v, %v", got, err)
 	}
 }
 
