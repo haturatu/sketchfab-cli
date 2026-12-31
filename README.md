@@ -124,6 +124,9 @@ A directory is zipped before the upload. Use one for formats that reference sepa
 sf model list
 sf model view MODEL_UID --web
 sf model edit MODEL_UID --name "New name" --description-file README.md
+sf model edit MODEL_UID --license free-st
+sf model edit MODEL_UID --shading shadeless --background-color "#202020"
+sf model replace MODEL_UID model.glb
 sf model status MODEL_UID --wait
 sf model unpublish MODEL_UID
 sf model delete MODEL_UID
@@ -132,12 +135,71 @@ sf collection create "Chairs" MODEL_UID
 sf collection add COLLECTION_UID MODEL_UID
 ```
 
-`sf api` calls any endpoint that has no command of its own:
+`sf model list` shows your own models. Use `--liked`, `--purchased`, `--user NAME` or `--org NAME` for other lists.
+
+### Properties
+
+| Command | What it changes |
+| --- | --- |
+| `sf model edit` | Name, description, tags, categories, license, price, visibility, password, age restriction, inspector, AR, comments, shading, background, orientation |
+| `sf model publish`, `sf model unpublish` | Published state |
+| `sf model replace` | The model file |
+| `sf model extra` | The extra archive of a model |
+| `sf collection edit` | Name, description, list of models |
+| `sf user edit` | Display name, biography, tagline, website, location, social accounts, skills, account password |
+| `sf org edit` | Display name, biography, tagline, website, location and social accounts of an organization |
+| `sf asset` | Backgrounds, environments and matcaps |
+
+List options such as `--tag` replace the whole list. Private models, passwords, AR, extra archives and custom backgrounds need a paid Sketchfab plan.
+
+The license slugs are `by`, `by-sa`, `by-nd`, `by-nc`, `by-nc-sa`, `by-nc-nd`, `cc0`, `free-st` (Free Standard), `st` (Standard) and `ed` (Editorial). `--price` needs `st` or `ed`.
+
+### Community
+
+```sh
+sf model like MODEL_UID
+sf user follow Smithsonian
+sf user followers
+sf collection subscribe COLLECTION_UID
+sf comment list MODEL_UID --sort -createdAt
+sf comment create MODEL_UID --body "Great topology!"
+```
+
+`unlike`, `unfollow`, `unsubscribe` and `sf comment delete` undo these actions.
+
+### Organizations
+
+`sf org` manages organizations and their projects. For the models and assets of an organization, add `--org` to the usual commands:
+
+```sh
+sf org list
+sf org project list my-team
+sf model list --org my-team
+sf model upload model.glb --org my-team --project PROJECT_UID
+sf model edit MODEL_UID --org my-team --visibility public
+sf search models chair --org my-team
+sf asset list background --org my-team
+```
+
+Organization models have a visibility (`public`, `private`, `protected` or `org`) instead of a draft state. New models are visible to the organization only.
+
+### Reference data
+
+`sf license`, `sf category`, `sf tag` and `sf skill` show the values that other options accept:
+
+```sh
+sf license list
+sf category list
+```
+
+### Other endpoints
+
+`sf api` calls any endpoint directly:
 
 ```sh
 sf api /licenses --jq '.results[].slug'
 sf api /me/models --paginate
-sf api /models/MODEL_UID/options --method PATCH -f shading=shadeless
+sf api /models/MODEL_UID -X PATCH -f name="New name"
 ```
 
 Run `sf COMMAND --help` or `man sf-model-upload` for all options.

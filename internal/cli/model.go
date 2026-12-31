@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,14 +15,40 @@ import (
 	"github.com/haturatu/sketchfab-cli/internal/output"
 )
 
-// licenses are the slugs accepted by the API.
-var licenses = []string{"by", "by-sa", "by-nd", "by-nc", "by-nc-sa", "by-nc-nd", "cc0", "ed", "st"}
+// licenses are the slugs known at release time. The API reference lags behind
+// the service, so other values are checked against GET /licenses.
+var licenses = []string{"by", "by-sa", "by-nd", "by-nc", "by-nc-sa", "by-nc-nd", "cc0", "free-st", "st", "ed"}
+
+func licenseFlag(cmd *cobra.Command, dst *string, usage string) {
+	cmd.Flags().StringVar(dst, "license", "", usage+": "+strings.Join(licenses, ", "))
+	_ = cmd.RegisterFlagCompletionFunc("license", cobra.FixedCompletions(licenses, cobra.ShellCompDirectiveNoFileComp))
+}
+
+// checkLicense catches typos before a long upload or a search that would
+// silently match nothing.
+func checkLicense(ctx context.Context, c *api.Client, slug string) error {
+	if slug == "" || slices.Contains(licenses, slug) {
+		return nil
+	}
+	items, err := c.List(ctx, "/licenses", nil, 0)
+	if err != nil {
+		return err
+	}
+	var available []string
+	for _, item := range items {
+		if str(item, "slug") == slug {
+			return nil
+		}
+		available = append(available, str(item, "slug"))
+	}
+	return fmt.Errorf("unknown license %q; available: %s", slug, strings.Join(available, ", "))
+}
 
 func newModelCmd(a *app) *cobra.Command {
 	return group("model", "Manage 3D models",
 		newModelListCmd(a), newModelViewCmd(a), newModelUploadCmd(a), newModelDownloadCmd(a),
-		newModelEditCmd(a), newModelPublishCmd(a, true), newModelPublishCmd(a, false),
-		newModelStatusCmd(a), newModelDeleteCmd(a))
+		newModelEditCmd(a), newModelReplaceCmd(a), newModelExtraCmd(a), newModelPublishCmd(a, true), newModelPublishCmd(a, false),
+		newModelStatusCmd(a), newModelDeleteCmd(a), newModelLikeCmd(a, true), newModelLikeCmd(a, false))
 }
 
 func limitFlag(cmd *cobra.Command, limit *int) {
@@ -34,71 +60,6 @@ func checkLimit(limit int) error {
 		return errors.New("--limit must not be negative")
 	}
 	return nil
-}
-
-func newModelListCmd(a *app) *cobra.Command {
-	var jf jsonFlags
-	var limit int
-	var user, query string
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List your models, or the public models of a user",
-		Example: `  sf model list --limit 100
-  sf model list --json uid,name,viewerUrl
-  sf model list --user Smithsonian`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := checkLimit(limit); err != nil {
-				return err
-			}
-			c, err := a.client(cmd.Context())
-			if err != nil {
-				return err
-			}
-			path, params := "/me/models", url.Values{}
-			switch {
-			case user != "":
-				name, err := api.ParseUser(user)
-				if err != nil {
-					return err
-				}
-				path = "/models"
-				params.Set("user", name)
-				if query != "" {
-					path = "/search"
-					params.Set("type", "models")
-				}
-			case query != "":
-				path = "/me/search"
-				params.Set("type", "models")
-			}
-			if query != "" {
-				params.Set("q", query)
-			}
-			if user == "" {
-				if err := c.RequireAuth(); err != nil {
-					return err
-				}
-			}
-			models, err := c.List(cmd.Context(), path, params, limit)
-			if err != nil {
-				return err
-			}
-			if jf.enabled(a) {
-				return jf.printList(a, models)
-			}
-			t := output.Table{Header: []string{"UID", "NAME", "STATUS", "CREATED"}}
-			for _, m := range models {
-				t.Add(str(m, "uid"), str(m, "name"), modelStatus(m), date(str(m, "createdAt")))
-			}
-			return a.printTable(&t)
-		},
-	}
-	jf.register(cmd)
-	limitFlag(cmd, &limit)
-	cmd.Flags().StringVarP(&user, "user", "u", "", "list the public models of this user")
-	cmd.Flags().StringVarP(&query, "query", "q", "", "only models matching these keywords")
-	return cmd
 }
 
 func newModelViewCmd(a *app) *cobra.Command {
@@ -115,7 +76,7 @@ func newModelViewCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if web {
+			if web && a.org == "" {
 				return a.openURL(modelURL(uid))
 			}
 			password, err := a.readPassword(passwordFile)
@@ -130,6 +91,9 @@ func newModelViewCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if web {
+				return a.openURL(viewerURL(m, uid))
+			}
 			if jf.enabled(a) {
 				return jf.printOne(a, m)
 			}
@@ -137,7 +101,7 @@ func newModelViewCmd(a *app) *cobra.Command {
 				{"Name", str(m, "name")},
 				{"UID", uid},
 				{"Author", str(m, "user", "username")},
-				{"Status", modelStatus(m)},
+				{"Status", a.modelStatus(m)},
 				{"License", str(m, "license", "label")},
 				{"Downloadable", str(m, "isDownloadable")},
 				{"Faces", str(m, "faceCount")},
@@ -149,6 +113,7 @@ func newModelViewCmd(a *app) *cobra.Command {
 				{"Views", str(m, "viewCount")},
 				{"Likes", str(m, "likeCount")},
 				{"Tags", names(m, "tags", "slug")},
+				{"Org tags", names(m, "orgTags", "slug")},
 				{"Categories", names(m, "categories", "slug")},
 				{"Created", date(str(m, "createdAt"))},
 				{"Published", date(str(m, "publishedAt"))},
@@ -165,6 +130,7 @@ func newModelViewCmd(a *app) *cobra.Command {
 	jf.register(cmd)
 	cmd.Flags().BoolVarP(&web, "web", "w", false, "open the model in a browser")
 	passwordFlag(cmd, &passwordFile, "read the password of a protected model from `file` (\"-\" for stdin)")
+	a.orgFlag(cmd, orgModelUsage)
 	return cmd
 }
 
@@ -174,13 +140,24 @@ func passwordFlag(cmd *cobra.Command, dst *string, usage string) {
 
 func modelURL(uid string) string { return "https://sketchfab.com/3d-models/" + uid }
 
+// viewerURL prefers the address reported by the API, which differs for
+// organization models.
+func viewerURL(m api.Object, uid string) string {
+	if u := str(m, "viewerUrl"); u != "" {
+		return u
+	}
+	return modelURL(uid)
+}
+
 // modelFields are the metadata options shared by upload and edit.
 type modelFields struct {
 	name, description, descriptionFile string
 	license, passwordFile              string
 	tags, categories                   []string
 	private, inspectable               bool
-	ageRestricted                      bool
+	ageRestricted, ar                  bool
+	// Only for organization models.
+	visibility, project string
 }
 
 func (f *modelFields) register(cmd *cobra.Command) {
@@ -190,16 +167,41 @@ func (f *modelFields) register(cmd *cobra.Command) {
 	fl.StringVarP(&f.descriptionFile, "description-file", "F", "", "read the description from `file` (\"-\" for stdin)")
 	fl.StringSliceVarP(&f.tags, "tag", "t", nil, "tag slug (repeatable or comma-separated)")
 	fl.StringSliceVar(&f.categories, "category", nil, "category slug (repeatable or comma-separated)")
-	enumFlag(cmd, &f.license, "license", "license slug; this makes the model downloadable by others", licenses...)
 	fl.BoolVar(&f.private, "private", false, "make the model private (paid plans)")
 	fl.BoolVar(&f.inspectable, "inspectable", false, "enable the model inspector (required for downloadable models)")
 	fl.BoolVar(&f.ageRestricted, "age-restricted", false, "mark the model as age-restricted")
+	fl.BoolVar(&f.ar, "ar", false, "enable AR (paid plans)")
 	passwordFlag(cmd, &f.passwordFile, "read the password that will protect the model from `file` (\"-\" for stdin; paid plans)")
+	enumFlag(cmd, &f.visibility, "visibility", "visibility of an organization model: public, private, protected or org",
+		"public", "private", "protected", "org")
+	fl.StringVar(&f.project, "project", "", "project `uid` of an organization model (see 'sf org project list')")
 	cmd.MarkFlagsMutuallyExclusive("description", "description-file")
+}
+
+// checkOrgFlags rejects options that the chosen kind of model does not have,
+// since the API would silently ignore them.
+func (a *app) checkOrgFlags(cmd *cobra.Command) error {
+	if a.org == "" {
+		for _, name := range []string{"visibility", "project"} {
+			if cmd.Flags().Changed(name) {
+				return fmt.Errorf("--%s needs --org", name)
+			}
+		}
+		return nil
+	}
+	for _, name := range []string{"private", "ar", "price", "comments", "draft", "publish"} {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("--%s does not apply to organization models; see --visibility and --project", name)
+		}
+	}
+	return nil
 }
 
 // form converts only the flags the user gave, so nothing else is overwritten.
 func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
+	if err := a.checkOrgFlags(cmd); err != nil {
+		return nil, err
+	}
 	var form api.Form
 	changed := cmd.Flags().Changed
 	if f.descriptionFile == "-" && f.passwordFile == "-" {
@@ -217,6 +219,12 @@ func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
 	} else if changed("description") {
 		form.Add("description", f.description)
 	}
+	if changed("tag") && len(f.tags) == 0 {
+		return nil, errEmptyList("tag")
+	}
+	if changed("category") && len(f.categories) == 0 {
+		return nil, errEmptyList("category")
+	}
 	form.Add("tags", f.tags...)
 	form.Add("categories", f.categories...)
 	if f.license != "" {
@@ -232,6 +240,7 @@ func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
 		{"private", "private", f.private},
 		{"inspectable", "isInspectable", f.inspectable},
 		{"age-restricted", "isAgeRestricted", f.ageRestricted},
+		{"ar", "isArEnabled", f.ar},
 	} {
 		if changed(b.flag) {
 			form.Add(b.field, strconv.FormatBool(b.value))
@@ -243,19 +252,44 @@ func (f *modelFields) form(a *app, cmd *cobra.Command) (api.Form, error) {
 	}
 	if password != "" {
 		form.Add("password", password)
+		if a.org != "" {
+			if f.visibility != "" && f.visibility != "protected" {
+				return nil, errors.New("a password needs --visibility protected")
+			}
+			f.visibility = "protected"
+		}
+	}
+	if f.visibility != "" {
+		form.Add("visibility", f.visibility)
+	}
+	if f.project != "" {
+		form.Add("orgProject", f.project)
 	}
 	return form, nil
 }
 
+const licenseUsage = "license slug; this makes the model downloadable by others"
+
 func newModelEditCmd(a *app) *cobra.Command {
 	var fields modelFields
+	var options viewOptions
 	var comments bool
+	var price int
 	cmd := &cobra.Command{
 		Use:   "edit MODEL",
-		Short: "Change the metadata of a model",
-		Long:  "Change the metadata of a model. Only the given options are updated; --tag and --category replace the whole list.",
+		Short: "Change the properties of a model",
+		Long: `Change the metadata and the 3D view options of a model.
+
+Only the given options are updated; --tag and --category replace the whole list.
+Metadata and view options (--shading, --background-*, --orientation-*) are sent
+as two requests, metadata first.
+
+Use 'sf model replace' to change the model file itself.`,
 		Example: `  sf model edit MODEL_UID --name "New name"
-  sf model edit MODEL_UID --description-file README.md --tag anime,character`,
+  sf model edit MODEL_UID --description-file README.md --tag anime,character
+  sf model edit MODEL_UID --license free-st
+  sf model edit MODEL_UID --shading shadeless --background-color "#202020"
+  sf model edit MODEL_UID --org my-team --visibility public`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uid, err := api.ParseModelUID(args[0])
@@ -269,18 +303,52 @@ func newModelEditCmd(a *app) *cobra.Command {
 			if cmd.Flags().Changed("comments") {
 				form.Add("hasCommentsDisabled", strconv.FormatBool(!comments))
 			}
-			if len(form) == 0 {
-				return errors.New("nothing to change; see 'sf model edit --help'")
+			if cmd.Flags().Changed("price") {
+				if price < 0 {
+					return errors.New("--price must not be negative")
+				}
+				form.Add("price", strconv.Itoa(price))
 			}
-			if err := a.patchModel(cmd.Context(), uid, form); err != nil {
+			view, err := options.form(cmd)
+			if err != nil {
 				return err
 			}
-			a.log.Infof("Updated %s", modelURL(uid))
+			if len(form)+len(view) == 0 {
+				return errors.New("nothing to change; see 'sf model edit --help'")
+			}
+			c, err := a.client(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if err := c.RequireAuth(); err != nil {
+				return err
+			}
+			if err := checkLicense(cmd.Context(), c, fields.license); err != nil {
+				return err
+			}
+			if len(form) > 0 {
+				if _, err := c.Send(cmd.Context(), http.MethodPatch, c.ModelsPath+"/"+uid, form); err != nil {
+					return err
+				}
+			}
+			if len(view) > 0 {
+				if _, err := c.Send(cmd.Context(), http.MethodPatch, c.ModelsPath+"/"+uid+"/options", view); err != nil {
+					if len(form) > 0 {
+						err = fmt.Errorf("the metadata was updated, but the view options were not: %w", err)
+					}
+					return err
+				}
+			}
+			a.log.Infof("Updated model %s", uid)
 			return nil
 		},
 	}
 	fields.register(cmd)
+	licenseFlag(cmd, &fields.license, licenseUsage)
+	options.register(cmd)
+	cmd.Flags().IntVar(&price, "price", 0, "price for sale; needs the st or ed license")
 	cmd.Flags().BoolVar(&comments, "comments", true, "allow comments")
+	a.orgFlag(cmd, orgModelUsage)
 	return cmd
 }
 
@@ -368,7 +436,7 @@ With --wait, a failed state makes the command exit with code 1.`,
 			if jf.enabled(a) {
 				return jf.printOne(a, api.Object{
 					"uid": uid, "name": m["name"], "processing": state, "error": reason,
-					"published": modelStatus(m) == "PUBLISHED", "viewerUrl": m["viewerUrl"],
+					"published": a.modelStatus(m) == "PUBLISHED" || a.org != "" && str(m, "publishedAt") != "", "viewerUrl": m["viewerUrl"],
 				})
 			}
 			if reason != "" {
@@ -380,6 +448,7 @@ With --wait, a failed state makes the command exit with code 1.`,
 	}
 	jf.register(cmd)
 	wait.register(cmd)
+	a.orgFlag(cmd, orgModelUsage)
 	return cmd
 }
 
@@ -406,7 +475,7 @@ func newModelDeleteCmd(a *app) *cobra.Command {
 				return err
 			}
 			for _, uid := range uids {
-				if err := c.Delete(cmd.Context(), "/models/"+uid, nil); err != nil {
+				if err := c.Delete(cmd.Context(), c.ModelsPath+"/"+uid, nil); err != nil {
 					return err
 				}
 				a.log.Infof("Deleted %s", uid)
@@ -415,6 +484,7 @@ func newModelDeleteCmd(a *app) *cobra.Command {
 		},
 	}
 	yesFlag(cmd, &yes)
+	a.orgFlag(cmd, "the models belong to this organization")
 	return cmd
 }
 

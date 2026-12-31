@@ -7,7 +7,11 @@ import (
 )
 
 func newUserCmd(a *app) *cobra.Command {
-	return group("user", "Show user profiles", newUserViewCmd(a), newUserMeCmd(a))
+	return group("user", "Show and follow users and edit your profile",
+		newUserListCmd(a), newUserViewCmd(a), newUserMeCmd(a), newUserAccountCmd(a), newUserEditCmd(a), newUserAvatarCmd(a),
+		newUserFollowCmd(a, true), newUserFollowCmd(a, false),
+		newUserRelationCmd(a, "followers", "List your followers, or those of a user", "followers"),
+		newUserRelationCmd(a, "following", "List the users that you or another user follow", "followings"))
 }
 
 func newUserViewCmd(a *app) *cobra.Command {

@@ -96,10 +96,14 @@ func names(obj api.Object, list, key string) string {
 	return strings.Join(out, ", ")
 }
 
-// modelStatus summarises processing and publication in one word.
-func modelStatus(m api.Object) string {
+// modelStatus summarises processing and publication in one word. Organization
+// models have a visibility instead of a published state.
+func (a *app) modelStatus(m api.Object) string {
 	if state, _ := api.ProcessingState(m); state != "" && state != api.Succeeded {
 		return state
+	}
+	if a.org != "" {
+		return strings.ToUpper(str(m, "visibility"))
 	}
 	if published, ok := m["isPublished"].(bool); ok && !published {
 		return "DRAFT"
@@ -162,4 +166,16 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", value, "KMGTP"[exp])
+}
+
+// objects converts a decoded JSON array, skipping anything but objects.
+func objects(v any) []api.Object {
+	items, _ := v.([]any)
+	out := []api.Object{}
+	for _, item := range items {
+		if obj, ok := item.(api.Object); ok {
+			out = append(out, obj)
+		}
+	}
+	return out
 }

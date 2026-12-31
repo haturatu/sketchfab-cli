@@ -77,7 +77,7 @@ func (e *env) runIn(stdin string, args ...string) result {
 		inTTY: e.tty, errTTY: e.tty,
 		cfg:     config.Default(),
 		log:     &logging.Logger{Out: &out, Err: &errOut},
-		baseURL: e.url + "/v3", oauthURL: e.url + "/oauth2",
+		baseURL: e.url + "/v3", oauthURL: e.url + "/oauth2", pollInterval: time.Millisecond,
 		openURL: func(u string) error { fmt.Fprintln(&out, "open", u); return nil },
 	}
 	if e.open != nil {

@@ -29,7 +29,11 @@ func (c *Client) List(ctx context.Context, path string, query url.Values, limit 
 		if err != nil {
 			return nil, err
 		}
-		results, _ := page["results"].([]any)
+		results, isList := page["results"].([]any)
+		if !isList && page["uid"] != nil {
+			// Some lists are documented as a single object.
+			return []Object{page}, nil
+		}
 		for _, r := range results {
 			if obj, ok := r.(Object); ok {
 				items = append(items, obj)

@@ -16,7 +16,8 @@ import (
 func newCollectionCmd(a *app) *cobra.Command {
 	return group("collection", "Manage collections",
 		newCollectionListCmd(a), newCollectionViewCmd(a), newCollectionCreateCmd(a), newCollectionEditCmd(a),
-		newCollectionAddCmd(a), newCollectionRemoveCmd(a), newCollectionDeleteCmd(a))
+		newCollectionAddCmd(a), newCollectionRemoveCmd(a), newCollectionDeleteCmd(a),
+		newCollectionSubscribeCmd(a, true), newCollectionSubscribeCmd(a, false), newCollectionThumbnailsCmd(a))
 }
 
 func (a *app) printCollections(items []api.Object) error {
@@ -25,49 +26,6 @@ func (a *app) printCollections(items []api.Object) error {
 		t.Add(str(c, "uid"), str(c, "name"), str(c, "user", "username"), str(c, "modelCount"), date(str(c, "updatedAt")))
 	}
 	return a.printTable(&t)
-}
-
-func newCollectionListCmd(a *app) *cobra.Command {
-	var jf jsonFlags
-	var limit int
-	var user string
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List your collections, or those of a user",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := checkLimit(limit); err != nil {
-				return err
-			}
-			c, err := a.client(cmd.Context())
-			if err != nil {
-				return err
-			}
-			path, query := "/me/collections", url.Values{}
-			if user != "" {
-				name, err := api.ParseUser(user)
-				if err != nil {
-					return err
-				}
-				path = "/collections"
-				query.Set("user", name)
-			} else if err := c.RequireAuth(); err != nil {
-				return err
-			}
-			items, err := c.List(cmd.Context(), path, query, limit)
-			if err != nil {
-				return err
-			}
-			if jf.enabled(a) {
-				return jf.printList(a, items)
-			}
-			return a.printCollections(items)
-		},
-	}
-	jf.register(cmd)
-	limitFlag(cmd, &limit)
-	cmd.Flags().StringVarP(&user, "user", "u", "", "list the collections of this user")
-	return cmd
 }
 
 func newCollectionViewCmd(a *app) *cobra.Command {
@@ -159,9 +117,11 @@ func newCollectionCreateCmd(a *app) *cobra.Command {
 
 func newCollectionEditCmd(a *app) *cobra.Command {
 	var name, description string
+	var models []string
 	cmd := &cobra.Command{
 		Use:   "edit COLLECTION",
-		Short: "Rename or describe a collection",
+		Short: "Change a collection",
+		Long:  "Change a collection. --model replaces the whole list of models; use 'add' and 'remove' for single ones.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uid, err := api.ParseCollectionUID(args[0])
@@ -169,8 +129,15 @@ func newCollectionEditCmd(a *app) *cobra.Command {
 				return err
 			}
 			newName, newDescription := cmd.Flags().Changed("name"), cmd.Flags().Changed("description")
-			if !newName && !newDescription {
-				return errors.New("nothing to change; pass --name or --description")
+			if !newName && !newDescription && !cmd.Flags().Changed("model") {
+				return errors.New("nothing to change; pass --name, --description or --model")
+			}
+			uids, err := modelUIDs(models)
+			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("model") && len(uids) == 0 {
+				return errEmptyList("model")
 			}
 			c, err := a.client(cmd.Context())
 			if err != nil {
@@ -191,6 +158,7 @@ func newCollectionEditCmd(a *app) *cobra.Command {
 			if newDescription {
 				form.Add("description", description)
 			}
+			form.Add("models", uids...)
 			if _, err := c.Send(cmd.Context(), http.MethodPatch, "/collections/"+uid, form); err != nil {
 				return err
 			}
@@ -200,6 +168,7 @@ func newCollectionEditCmd(a *app) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&name, "name", "n", "", "new name")
 	cmd.Flags().StringVarP(&description, "description", "d", "", "new description")
+	cmd.Flags().StringSliceVar(&models, "model", nil, "model UID or URL (repeatable or comma-separated)")
 	return cmd
 }
 

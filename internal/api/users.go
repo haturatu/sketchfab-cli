@@ -4,22 +4,30 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"strings"
 )
 
-// User looks a user up by uid or, failing that, by exact username.
-func (c *Client) User(ctx context.Context, name string) (Object, error) {
+// UserUID returns the uid of a user given by uid or username.
+func (c *Client) UserUID(ctx context.Context, name string) (string, error) {
 	if uidPattern.MatchString(name) {
-		return c.Get(ctx, "/users/"+name, nil, nil)
+		return name, nil
 	}
-	users, err := c.List(ctx, "/search", url.Values{"type": {"users"}, "username": {name}}, maxPageSize)
+	user, err := c.User(ctx, name)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	for _, u := range users {
-		if s, _ := u["username"].(string); strings.EqualFold(s, name) {
-			return u, nil
-		}
+	uid, _ := user["uid"].(string)
+	if uid == "" {
+		return "", fmt.Errorf("the API did not report the uid of %q", name)
 	}
-	return nil, fmt.Errorf("user %q not found", name)
+	return uid, nil
+}
+
+// User returns a user given by uid or username.
+func (c *Client) User(ctx context.Context, name string) (Object, error) {
+	if !uidPattern.MatchString(name) {
+		// Undocumented for users, but the documented username search is fuzzy
+		// and often leaves out the exact match.
+		name = "@" + url.PathEscape(name)
+	}
+	return c.Get(ctx, "/users/"+name, nil, nil)
 }

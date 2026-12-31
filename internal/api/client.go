@@ -52,6 +52,8 @@ type Client struct {
 	Credential Credential
 	UserAgent  string
 	Debugf     func(format string, args ...any)
+	// ModelsPath is the models endpoint: that of the user or an organization.
+	ModelsPath string
 	// RetryDelay is the base of the exponential backoff.
 	RetryDelay time.Duration
 }
@@ -63,6 +65,7 @@ func New(cred Credential, userAgent string) *Client {
 		HTTP:       &http.Client{},
 		Credential: cred,
 		UserAgent:  userAgent,
+		ModelsPath: "/models",
 		RetryDelay: time.Second,
 	}
 }
