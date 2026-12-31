@@ -55,7 +55,24 @@ Credentials are looked up in this order:
 3. The active account in the keyring
 4. The active account in `auth.json`
 
-`sf` accepts existing OAuth access tokens, but it does not run the OAuth login flow or refresh tokens.
+### Log in through the browser
+
+`sf` also supports [Sketchfab Login](https://sketchfab.com/developers/oauth) (OAuth 2.0). Sketchfab only allows registered applications, and this project does not ship with a client ID. Contact Sketchfab to register your own application with these values:
+
+| Field | Value |
+| --- | --- |
+| Grant type | Authorization Code |
+| Redirect URI | `http://127.0.0.1:8723/callback` |
+
+Then log in with the client ID you receive. `sf` asks for the client secret, or reads it from `SKETCHFAB_CLIENT_SECRET`.
+
+```sh
+sf auth login --web --client-id CLIENT_ID
+```
+
+The client ID is remembered, and the client secret is stored with the token. `sf` renews the login automatically when you use it in the last quarter of the token's lifetime. **An expired login cannot be renewed**, so run `sf auth login --web` again in that case.
+
+If you registered a different redirect URI, pass it with `--redirect-uri`. It must be a loopback address with a port. On a remote machine, use `--no-browser` and forward the port over SSH.
 
 ## Search
 
@@ -165,6 +182,8 @@ sf config set download_format gltf
 | `download_format` | `glb` | `glb`, `gltf`, `usdz` or `source` |
 | `cache` | `false` | Keep downloaded archives |
 | `upload.draft` | `true` | Upload as unpublished drafts |
+| `oauth.client_id` | | Client ID of your OAuth application |
+| `oauth.redirect_uri` | `http://127.0.0.1:8723/callback` | Its redirect URI |
 
 ## Develop
 

@@ -79,7 +79,9 @@ func newConfigCmd(a *app) *cobra.Command {
   prompt           ask questions on a terminal (default true)
   download_format  glb, gltf, usdz or source (default glb)
   cache            keep downloaded archives in ~/.cache/sf (default false)
-  upload.draft     upload as unpublished drafts (default true)`
+  upload.draft     upload as unpublished drafts (default true)
+  oauth.client_id     client ID of your registered OAuth application
+  oauth.redirect_uri  its redirect URI (default http://127.0.0.1:8723/callback)`
 	return cmd
 }
 

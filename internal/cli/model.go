@@ -51,7 +51,7 @@ func newModelListCmd(a *app) *cobra.Command {
 			if err := checkLimit(limit); err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -122,7 +122,7 @@ func newModelViewCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -285,7 +285,7 @@ func newModelEditCmd(a *app) *cobra.Command {
 }
 
 func (a *app) patchModel(ctx context.Context, uid string, form api.Form) error {
-	c, err := a.client()
+	c, err := a.client(ctx)
 	if err != nil {
 		return err
 	}
@@ -351,7 +351,7 @@ With --wait, a failed state makes the command exit with code 1.`,
 			if err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -394,7 +394,7 @@ func newModelDeleteCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := a.client()
+			c, err := a.client(cmd.Context())
 			if err != nil {
 				return err
 			}

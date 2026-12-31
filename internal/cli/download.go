@@ -91,7 +91,7 @@ are given; otherwise it names the file. "-" writes a single archive to stdout.`,
 			if d.password, err = a.readPassword(passwordFile); err != nil {
 				return err
 			}
-			if d.c, err = a.client(); err != nil {
+			if d.c, err = a.client(cmd.Context()); err != nil {
 				return err
 			}
 			if err := d.c.RequireAuth(); err != nil {

@@ -105,7 +105,7 @@ func (a *app) callAPI(cmd *cobra.Command, path string, o *apiOptions) error {
 			form.Add(k, v)
 		}
 	}
-	c, err := a.client()
+	c, err := a.client(cmd.Context())
 	if err != nil {
 		return err
 	}

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -33,7 +34,10 @@ const (
 	exitTerminate = 143
 )
 
-var errCancelled = errors.New("cancelled")
+var (
+	errCancelled = errors.New("cancelled")
+	errExpired   = fmt.Errorf("the OAuth login has expired; run 'sf auth login --web': %w", api.ErrNoCredentials)
+)
 
 // app carries what commands share.
 type app struct {
@@ -48,7 +52,8 @@ type app struct {
 	log     *logging.Logger
 	openURL func(string) error
 	// baseURL replaces the API root in tests.
-	baseURL string
+	baseURL  string
+	oauthURL string
 }
 
 func newApp() *app {
@@ -61,6 +66,8 @@ func newApp() *app {
 		errTTY:  term.IsTerminal(int(os.Stderr.Fd())),
 		cfg:     config.Default(),
 		openURL: openBrowser,
+
+		oauthURL: auth.DefaultOAuthURL,
 	}
 	a.color = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	a.log = &logging.Logger{Out: a.out, Err: a.err, Color: a.color && a.errTTY}
@@ -103,7 +110,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 	}
 	a.log.Errorf("%s", output.CleanText(err.Error()))
 	switch {
-	case errors.Is(err, errCancelled):
+	case errors.Is(err, errCancelled), errors.Is(err, auth.ErrDenied):
 		return exitCancel
 	case api.IsAuth(err):
 		return exitAuth
@@ -196,27 +203,62 @@ func (a *app) clientWith(cred api.Credential) *api.Client {
 
 // client returns a client with the best available credential, if any. Public
 // endpoints work without one.
-func (a *app) client() (*api.Client, error) {
-	cred, _, err := a.credential()
+func (a *app) client(ctx context.Context) (*api.Client, error) {
+	cred, _, err := a.credential(ctx)
 	if err != nil && !errors.Is(err, auth.ErrNotFound) {
 		return nil, err
 	}
 	return a.clientWith(cred), nil
 }
 
-// credential resolves the environment first, then the active account.
-func (a *app) credential() (api.Credential, string, error) {
+// credential resolves the environment first, then the active account. OAuth
+// logins that are close to expiry are renewed on the way.
+func (a *app) credential(ctx context.Context) (api.Credential, string, error) {
 	if cred, env := auth.FromEnv(); env != "" {
 		return cred, env, nil
 	}
-	if a.cfg.ActiveUser == "" {
+	user := a.cfg.ActiveUser
+	if user == "" {
 		return api.Credential{}, "", auth.ErrNotFound
 	}
-	cred, source, err := auth.Load(a.cfg.ActiveUser)
+	cred, source, err := auth.Load(user)
 	if err != nil {
-		a.log.Debugf("credential of %s: %v", a.cfg.ActiveUser, err)
+		a.log.Debugf("credential of %s: %v", user, err)
+		return cred, source, err
 	}
-	return cred, source, err
+	now := time.Now().Unix()
+	if cred.ExpiresAt != 0 && now >= cred.ExpiresAt {
+		return cred, source, errExpired
+	}
+	if cred.RefreshToken == "" || cred.RenewAt == 0 || now < cred.RenewAt {
+		return cred, source, nil
+	}
+	fresh, err := a.renew(ctx, user, cred, source)
+	if err != nil {
+		if ctx.Err() != nil {
+			return cred, source, ctx.Err()
+		}
+		a.log.Warnf("cannot renew the login of %s: %v", user, err)
+	}
+	return fresh, source, nil
+}
+
+// renew exchanges and stores the refresh token. On failure it returns the
+// credential that is still worth trying.
+func (a *app) renew(ctx context.Context, user string, cred api.Credential, source string) (api.Credential, error) {
+	fresh, err := auth.Refresh(ctx, a.oauthURL, cred)
+	if err != nil {
+		// A parallel sf process may have used the refresh token first.
+		if stored, _, loadErr := auth.Load(user); loadErr == nil && stored.Token != cred.Token {
+			return stored, nil
+		}
+		return cred, err
+	}
+	a.log.Debugf("renewed the login of %s", user)
+	if err := auth.Update(user, fresh, source); err != nil {
+		return fresh, fmt.Errorf("the new token could not be saved, so log in again with 'sf auth login --web': %w", err)
+	}
+	return fresh, nil
 }
 
 func openBrowser(url string) error {

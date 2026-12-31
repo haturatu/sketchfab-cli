@@ -23,7 +23,8 @@ const (
 	// EnvAccessToken holds an OAuth 2.0 access token.
 	EnvAccessToken = "SKETCHFAB_ACCESS_TOKEN"
 
-	service = "sketchfab-cli"
+	service       = "sketchfab-cli"
+	sourceKeyring = "keyring"
 	// keyringTimeout leaves time to unlock the keyring but avoids hanging
 	// forever on a headless machine.
 	keyringTimeout = 30 * time.Second
@@ -51,7 +52,7 @@ func Load(user string) (api.Credential, string, error) {
 		if err := json.Unmarshal([]byte(secret), &cred); err != nil {
 			return cred, "", fmt.Errorf("decode keyring entry: %w", err)
 		}
-		return cred, "keyring", nil
+		return cred, sourceKeyring, nil
 	}
 	creds, path, err := readFile()
 	if err != nil {
@@ -106,6 +107,15 @@ func Delete(user string) error {
 		return fmt.Errorf("keyring: %w", err)
 	}
 	return nil
+}
+
+// Update replaces a stored credential in the store it was loaded from.
+func Update(user string, cred api.Credential, source string) error {
+	if source == sourceKeyring {
+		return SaveKeyring(user, cred)
+	}
+	_, err := SaveFile(user, cred)
+	return err
 }
 
 func deleteFromFile(user string) error {
