@@ -46,6 +46,7 @@ func (w *waitFlags) run(ctx context.Context, a *app, c *api.Client, uid string) 
 func newModelUploadCmd(a *app) *cobra.Command {
 	var jf jsonFlags
 	var fields modelFields
+	var options viewOptions
 	var wait waitFlags
 	var draft, publish bool
 	var timeout time.Duration
@@ -58,10 +59,14 @@ A directory is zipped first; use one for .gltf or .obj files that reference
 separate buffers, materials or textures. Models stay unpublished drafts unless
 you pass --publish or set upload.draft to false.
 
+With --org, --project is required. Organization models have no draft state: they
+are visible to the organization only unless you pass --visibility.
+
 An interrupted upload is never retried, because that could create a duplicate.`,
 		Example: `  sf model upload model.glb
   sf model upload model.blend --name "Kasane Teto" --publish
-  sf model upload ./gltf-export --wait --json uid,viewerUrl`,
+  sf model upload ./gltf-export --wait --json uid,viewerUrl
+  sf model upload model.glb --org my-team --project PROJECT_UID`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -76,6 +81,16 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 			if err != nil {
 				return err
 			}
+			if a.org != "" && fields.project == "" {
+				return errNoProject
+			}
+			view, err := options.json(cmd)
+			if err != nil {
+				return err
+			}
+			if view != "" {
+				form.Add("options", view)
+			}
 			if err := checkLicense(ctx, c, fields.license); err != nil {
 				return err
 			}
@@ -88,21 +103,24 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 			if fields.name == "" {
 				form.Add("name", strings.TrimSuffix(file.name, filepath.Ext(file.name)))
 			}
-			isDraft := a.cfg.Upload.Draft
-			if draft || publish {
-				isDraft = draft
+			if a.org == "" {
+				isDraft := a.cfg.Upload.Draft
+				if draft || publish {
+					isDraft = draft
+				}
+				form.Add("isPublished", strconv.FormatBool(!isDraft))
 			}
-			form.Add("isPublished", strconv.FormatBool(!isDraft))
 
-			var uid string
+			var created api.Object
 			err = a.transfer(ctx, file, timeout, func(ctx context.Context, r io.Reader) error {
-				uid, err = c.Upload(ctx, form, file.name, r, file.size)
+				created, err = c.Upload(ctx, form, file.name, r, file.size)
 				return err
 			})
 			if err != nil {
 				return uploadError(err, "the model may still exist, so check 'sf model list' before trying again")
 			}
-			model := api.Object{"uid": uid, "viewerUrl": modelURL(uid), "uri": c.BaseURL + "/models/" + uid}
+			uid := str(created, "uid")
+			model := api.Object{"uid": uid, "viewerUrl": viewerURL(created, uid), "uri": c.BaseURL + c.ModelsPath + "/" + uid}
 			if wait.enabled {
 				if model, err = wait.run(ctx, a, c, uid); err != nil {
 					return err
@@ -111,12 +129,14 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 			if jf.enabled(a) {
 				return jf.printOne(a, model)
 			}
-			_, err = fmt.Fprintln(a.out, str(model, "viewerUrl"))
+			_, err = fmt.Fprintln(a.out, viewerURL(model, uid))
 			return err
 		},
 	}
 	jf.register(cmd)
 	fields.register(cmd)
+	options.register(cmd)
+	a.orgFlag(cmd, "upload to this organization")
 	licenseFlag(cmd, &fields.license, licenseUsage)
 	wait.register(cmd)
 	cmd.Flags().BoolVar(&draft, "draft", false, "keep the model unpublished")
@@ -125,6 +145,8 @@ An interrupted upload is never retried, because that could create a duplicate.`,
 	cmd.MarkFlagsMutuallyExclusive("draft", "publish")
 	return cmd
 }
+
+var errNoProject = errors.New("an organization model needs --project; see 'sf org project list'")
 
 func newModelReplaceCmd(a *app) *cobra.Command {
 	var fields modelFields
@@ -141,7 +163,10 @@ it was. PATH works as in 'sf model upload'.
 
 The API does not report whether the inspector and AR are enabled, so pass
 --inspectable and --ar again if you use them. Downloadable models always keep
-the inspector.`,
+the inspector.
+
+With --org, --project is required, because the API does not report the project
+of a model either. The visibility is kept.`,
 		Example: `  sf model replace MODEL_UID model.glb --wait`,
 		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -154,6 +179,9 @@ the inspector.`,
 			if err != nil {
 				return err
 			}
+			if a.org != "" && fields.project == "" {
+				return errNoProject
+			}
 			file, err := openUpload(ctx, filepath.Clean(args[1]))
 			if err != nil {
 				return err
@@ -165,7 +193,18 @@ the inspector.`,
 			}
 			// The API documents defaults for fields left out of a replacement:
 			// a draft would be published and the flags would be reset.
-			form.Add("isPublished", strconv.FormatBool(str(model, "publishedAt") != ""))
+			if a.org == "" {
+				form.Add("isPublished", strconv.FormatBool(str(model, "publishedAt") != ""))
+			} else if fields.visibility == "" {
+				current := str(model, "visibility")
+				switch current {
+				case "":
+					return errors.New("the API did not report the visibility of the model; pass --visibility")
+				case "protected":
+					return errors.New("the model is protected by a password; pass --password-file to keep it protected or --visibility to change that")
+				}
+				form.Add("visibility", current)
+			}
 			if model["isAgeRestricted"] == true && !cmd.Flags().Changed("age-restricted") {
 				form.Add("isAgeRestricted", "true")
 			}
@@ -177,7 +216,7 @@ the inspector.`,
 				return err
 			}
 			err = a.transfer(ctx, file, timeout, func(ctx context.Context, r io.Reader) error {
-				_, err := c.SendFile(ctx, http.MethodPut, "/models/"+uid, form, "modelFile", file.name, r, file.size)
+				_, err := c.SendFile(ctx, http.MethodPut, c.ModelsPath+"/"+uid, form, "modelFile", file.name, r, file.size)
 				return err
 			})
 			if err != nil {
@@ -192,11 +231,12 @@ the inspector.`,
 					return err
 				}
 			}
-			_, err = fmt.Fprintln(a.out, modelURL(uid))
+			_, err = fmt.Fprintln(a.out, viewerURL(model, uid))
 			return err
 		},
 	}
 	fields.register(cmd)
+	a.orgFlag(cmd, orgModelUsage)
 	wait.register(cmd)
 	yesFlag(cmd, &yes)
 	cmd.Flags().DurationVar(&timeout, "timeout", 2*time.Hour, "abort the transfer after this long")

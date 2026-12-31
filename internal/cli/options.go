@@ -41,6 +41,24 @@ func (o *viewOptions) register(cmd *cobra.Command) {
 	cmd.MarkFlagsMutuallyExclusive("orientation-axis", "orientation-matrix")
 }
 
+// json encodes the given options as the single form field that uploads take,
+// or returns "" when there are none.
+func (o *viewOptions) json(cmd *cobra.Command) (string, error) {
+	form, err := o.form(cmd)
+	if err != nil || len(form) == 0 {
+		return "", err
+	}
+	options := map[string]any{}
+	for _, f := range form {
+		options[f.Name] = f.Value
+		if f.Name != "shading" {
+			options[f.Name] = json.RawMessage(f.Value)
+		}
+	}
+	data, err := json.Marshal(options)
+	return string(data), err
+}
+
 // form encodes the given options. Backgrounds and orientations are JSON
 // objects inside form fields.
 func (o *viewOptions) form(cmd *cobra.Command) (api.Form, error) {

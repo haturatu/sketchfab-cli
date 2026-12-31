@@ -16,7 +16,8 @@ import (
 func newCollectionCmd(a *app) *cobra.Command {
 	return group("collection", "Manage collections",
 		newCollectionListCmd(a), newCollectionViewCmd(a), newCollectionCreateCmd(a), newCollectionEditCmd(a),
-		newCollectionAddCmd(a), newCollectionRemoveCmd(a), newCollectionDeleteCmd(a))
+		newCollectionAddCmd(a), newCollectionRemoveCmd(a), newCollectionDeleteCmd(a),
+		newCollectionSubscribeCmd(a, true), newCollectionSubscribeCmd(a, false), newCollectionThumbnailsCmd(a))
 }
 
 func (a *app) printCollections(items []api.Object) error {
@@ -25,49 +26,6 @@ func (a *app) printCollections(items []api.Object) error {
 		t.Add(str(c, "uid"), str(c, "name"), str(c, "user", "username"), str(c, "modelCount"), date(str(c, "updatedAt")))
 	}
 	return a.printTable(&t)
-}
-
-func newCollectionListCmd(a *app) *cobra.Command {
-	var jf jsonFlags
-	var limit int
-	var user string
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List your collections, or those of a user",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := checkLimit(limit); err != nil {
-				return err
-			}
-			c, err := a.client(cmd.Context())
-			if err != nil {
-				return err
-			}
-			path, query := "/me/collections", url.Values{}
-			if user != "" {
-				name, err := api.ParseUser(user)
-				if err != nil {
-					return err
-				}
-				path = "/collections"
-				query.Set("user", name)
-			} else if err := c.RequireAuth(); err != nil {
-				return err
-			}
-			items, err := c.List(cmd.Context(), path, query, limit)
-			if err != nil {
-				return err
-			}
-			if jf.enabled(a) {
-				return jf.printList(a, items)
-			}
-			return a.printCollections(items)
-		},
-	}
-	jf.register(cmd)
-	limitFlag(cmd, &limit)
-	cmd.Flags().StringVarP(&user, "user", "u", "", "list the collections of this user")
-	return cmd
 }
 
 func newCollectionViewCmd(a *app) *cobra.Command {

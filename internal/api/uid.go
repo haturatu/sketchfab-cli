@@ -10,6 +10,7 @@ import (
 
 var (
 	uidPattern     = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	orgNamePattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]*$`)
 	uidSlugPattern = regexp.MustCompile(`(?:^|-)([0-9a-f]{32})$`)
 	// Models from 2012 and earlier have case-sensitive uids.
 	oldUIDPattern = regexp.MustCompile(`(?:^|-)([0-9A-Za-z]{27})$`)
@@ -85,4 +86,21 @@ func ParseUser(arg string) (string, error) {
 		return "", fmt.Errorf("%q is not a username or Sketchfab profile URL", arg)
 	}
 	return name, nil
+}
+
+// OrgPath returns the endpoint of an organization given by name, uid or URL.
+func OrgPath(arg string) (string, error) {
+	name := arg
+	if u, err := url.Parse(arg); err == nil && (u.Host == "sketchfab.com" || u.Host == "www.sketchfab.com") {
+		name = strings.TrimPrefix(strings.Trim(u.Path, "/"), "orgs/")
+		name, _, _ = strings.Cut(name, "/")
+	}
+	name = strings.TrimPrefix(name, "@")
+	switch {
+	case uidPattern.MatchString(name):
+		return "/orgs/" + name, nil
+	case orgNamePattern.MatchString(name):
+		return "/orgs/@" + name, nil
+	}
+	return "", fmt.Errorf("%q is not an organization name, UID or URL", arg)
 }

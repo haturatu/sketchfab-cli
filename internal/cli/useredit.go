@@ -11,21 +11,51 @@ import (
 	"github.com/haturatu/sketchfab-cli/internal/api"
 )
 
-func newUserEditCmd(a *app) *cobra.Command {
-	var bioFile, passwordFile string
-	var skills []string
-	// Text flags and the profile fields they set.
-	texts := []struct{ flag, field, usage string }{
-		{"name", "displayName", "display name"},
-		{"bio", "biography", "biography"},
-		{"tagline", "tagline", "tagline"},
-		{"website", "website", "website URL"},
-		{"city", "city", "city"},
-		{"country", "country", "country"},
-		{"twitter", "twitterUsername", "Twitter username"},
-		{"facebook", "facebookUsername", "Facebook username"},
-		{"linkedin", "linkedinUsername", "LinkedIn username"},
+// profileTexts maps flags to the profile fields shared by users and
+// organizations.
+var profileTexts = []struct{ flag, field, usage string }{
+	{"name", "displayName", "display name"},
+	{"bio", "biography", "biography"},
+	{"tagline", "tagline", "tagline"},
+	{"website", "website", "website URL"},
+	{"city", "city", "city"},
+	{"country", "country", "country"},
+	{"twitter", "twitterUsername", "Twitter username"},
+	{"facebook", "facebookUsername", "Facebook username"},
+	{"linkedin", "linkedinUsername", "LinkedIn username"},
+}
+
+type profileFlags struct{ bioFile string }
+
+func (p *profileFlags) register(cmd *cobra.Command) {
+	for _, t := range profileTexts {
+		cmd.Flags().String(t.flag, "", t.usage)
 	}
+	cmd.Flags().StringVar(&p.bioFile, "bio-file", "", "read the biography from `file` (\"-\" for stdin)")
+	cmd.MarkFlagsMutuallyExclusive("bio", "bio-file")
+}
+
+func (p *profileFlags) form(a *app, cmd *cobra.Command) (api.Form, error) {
+	var form api.Form
+	for _, t := range profileTexts {
+		if f := cmd.Flags().Lookup(t.flag); f.Changed {
+			form.Add(t.field, f.Value.String())
+		}
+	}
+	if cmd.Flags().Changed("bio-file") {
+		text, err := a.readTextFile(p.bioFile)
+		if err != nil {
+			return nil, err
+		}
+		form.Add("biography", text)
+	}
+	return form, nil
+}
+
+func newUserEditCmd(a *app) *cobra.Command {
+	var profile profileFlags
+	var passwordFile string
+	var skills []string
 	cmd := &cobra.Command{
 		Use:   "edit",
 		Short: "Change your own profile",
@@ -34,21 +64,12 @@ func newUserEditCmd(a *app) *cobra.Command {
   sf user edit --bio-file bio.md --skill blender,substance`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if bioFile == "-" && passwordFile == "-" {
+			if profile.bioFile == "-" && passwordFile == "-" {
 				return errors.New("only one option can read from stdin")
 			}
-			var form api.Form
-			for _, t := range texts {
-				if f := cmd.Flags().Lookup(t.flag); f.Changed {
-					form.Add(t.field, f.Value.String())
-				}
-			}
-			if cmd.Flags().Changed("bio-file") {
-				text, err := a.readTextFile(bioFile)
-				if err != nil {
-					return err
-				}
-				form.Add("biography", text)
+			form, err := profile.form(a, cmd)
+			if err != nil {
+				return err
 			}
 			password, err := a.readPassword(passwordFile)
 			if err != nil {
@@ -82,13 +103,9 @@ func newUserEditCmd(a *app) *cobra.Command {
 			return nil
 		},
 	}
-	for _, t := range texts {
-		cmd.Flags().String(t.flag, "", t.usage)
-	}
-	cmd.Flags().StringVar(&bioFile, "bio-file", "", "read the biography from `file` (\"-\" for stdin)")
+	profile.register(cmd)
 	cmd.Flags().StringSliceVar(&skills, "skill", nil, "skill slug (repeatable or comma-separated)")
 	cmd.Flags().StringVar(&passwordFile, "password-file", "", "read a new account password from `file` (\"-\" for stdin)")
-	cmd.MarkFlagsMutuallyExclusive("bio", "bio-file")
 	return cmd
 }
 

@@ -126,6 +126,7 @@ are given; otherwise it names the file. "-" writes a single archive to stdout.`,
 	fl.BoolVar(&blender, "blender", false, "import the result into a new Blender session")
 	fl.IntVarP(&jobs, "jobs", "j", 3, "number of parallel downloads")
 	passwordFlag(cmd, &passwordFile, "read the password of a protected model from `file` (\"-\" for stdin)")
+	a.orgFlag(cmd, "the models belong to this organization")
 	return cmd
 }
 
@@ -186,7 +187,9 @@ func (d *downloader) one(ctx context.Context, uid string) (api.Object, error) {
 	}
 
 	source := ""
-	if d.cache {
+	// Without updatedAt, which organization models lack, a cached archive could
+	// be outdated.
+	if d.cache && str(model, "updatedAt") != "" {
 		dir, err := downloadCacheDir()
 		if err != nil {
 			return nil, err

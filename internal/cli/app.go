@@ -48,6 +48,9 @@ type app struct {
 	inTTY, outTTY, errTTY bool
 	color                 bool
 
+	// org is the value of --org on commands that can act on an organization.
+	org string
+
 	cfg     *config.Config
 	log     *logging.Logger
 	openURL func(string) error
@@ -161,8 +164,13 @@ Exit codes: 0 success, 1 error, 2 cancelled, 4 authentication required,
 		newModelCmd(a),
 		newSearchCmd(a),
 		newCollectionCmd(a),
+		newCommentCmd(a),
 		newUserCmd(a),
 		newAssetCmd(a),
+		newCategoryCmd(a),
+		newTagCmd(a),
+		newSkillCmd(a),
+		newLicenseCmd(a),
 		newAPICmd(a),
 		newConfigCmd(a),
 		newCacheCmd(a),
@@ -212,8 +220,23 @@ func (a *app) client(ctx context.Context) (*api.Client, error) {
 	if err != nil && !errors.Is(err, auth.ErrNotFound) {
 		return nil, err
 	}
-	return a.clientWith(cred), nil
+	c := a.clientWith(cred)
+	if a.org != "" {
+		path, err := api.OrgPath(a.org)
+		if err != nil {
+			return nil, err
+		}
+		c.ModelsPath = path + "/models"
+		return c, c.RequireAuth()
+	}
+	return c, nil
 }
+
+func (a *app) orgFlag(cmd *cobra.Command, usage string) {
+	cmd.Flags().StringVar(&a.org, "org", "", usage+" (`name`, UID or URL)")
+}
+
+const orgModelUsage = "the model belongs to this organization"
 
 // credential resolves the environment first, then the active account. OAuth
 // logins that are close to expiry are renewed on the way.
