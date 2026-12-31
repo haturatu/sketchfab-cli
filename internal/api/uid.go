@@ -1,0 +1,72 @@
+package api
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+var (
+	uidPattern     = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	uidSlugPattern = regexp.MustCompile(`(?:^|-)([0-9a-f]{32})$`)
+)
+
+// ParseModelUID accepts a model uid or a Sketchfab model URL.
+func ParseModelUID(arg string) (string, error) {
+	return parseUID(arg, "model", "3d-models", "models")
+}
+
+// ParseCollectionUID accepts a collection uid or a Sketchfab collection URL.
+func ParseCollectionUID(arg string) (string, error) {
+	return parseUID(arg, "collection", "collections", "playlists")
+}
+
+func parseUID(arg, kind string, parents ...string) (string, error) {
+	if s := strings.ToLower(arg); uidPattern.MatchString(s) {
+		return s, nil
+	}
+	fail := fmt.Errorf("%q is not a %s UID or Sketchfab URL", arg, kind)
+	raw := arg
+	if strings.HasPrefix(raw, "sketchfab.com/") || strings.HasPrefix(raw, "www.sketchfab.com/") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fail
+	}
+	switch u.Host {
+	case "sketchfab.com", "www.sketchfab.com", "api.sketchfab.com":
+	default:
+		return "", fail
+	}
+	// Collection embeds carry the uid in the query string.
+	if s := strings.ToLower(u.Query().Get(kind)); uidPattern.MatchString(s) {
+		return s, nil
+	}
+	parts := strings.Split(strings.ToLower(u.Path), "/")
+	for i := 1; i < len(parts); i++ {
+		for _, parent := range parents {
+			if parts[i-1] != parent {
+				continue
+			}
+			if m := uidSlugPattern.FindStringSubmatch(parts[i]); m != nil {
+				return m[1], nil
+			}
+		}
+	}
+	return "", fail
+}
+
+// ParseUser accepts a username, a user uid or a profile URL.
+func ParseUser(arg string) (string, error) {
+	name := arg
+	if u, err := url.Parse(arg); err == nil && (u.Host == "sketchfab.com" || u.Host == "www.sketchfab.com") {
+		name, _, _ = strings.Cut(strings.Trim(u.Path, "/"), "/")
+	}
+	name = strings.TrimPrefix(name, "@")
+	if name == "" || strings.ContainsAny(name, "/?#") {
+		return "", fmt.Errorf("%q is not a username or Sketchfab profile URL", arg)
+	}
+	return name, nil
+}
